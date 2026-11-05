@@ -22,6 +22,7 @@ import re
 import time
 from typing import Any
 
+from absl import flags
 from absl import logging
 from etils import epath
 import jax
@@ -49,6 +50,14 @@ SHARED_VARIABLE_MAP_KEY = "shared_variable_map"
 # `DistributedEmbedding` natively supports cross-topology resharding.
 SPARSECORE_TOPOLOGY_KEY = sparsecore_checkpoint_utils.SPARSECORE_TOPOLOGY_KEY
 ORBAX_CHECKPOINT_DEFAULT_KEY = "default"
+
+ALLOW_LEGACY_V2_CHECKPOINTS = flags.DEFINE_bool(
+    "allow_legacy_v2_checkpoints",
+    False,
+    "Emergency bypass flag to allow loading deprecated legacy Orbax V2"
+    " flat-list checkpoints before full V2 removal.",
+    allow_override=True,
+)
 
 
 class CheckpointVersion(enum.StrEnum):
@@ -312,6 +321,9 @@ class KerasOrbaxCheckpointManagerV2(ocp.CheckpointManager):
       var.value.delete()
       var._value = None  # pylint: disable=protected-access
 
+    # Leave manager-level preemption recovery ungated so in-flight V2 runs can
+    # finish cleanly; standalone/eval restores are gated in
+    # `restore_keras_checkpoint`.
     _log_v2_deprecation_warning(str(self.directory))
     logging.info("Restoring checkpoint for epoch %s...", epoch)
 
@@ -1279,6 +1291,34 @@ def _log_v2_deprecation_warning(checkpoint_path: str) -> None:
   )
 
 
+class LegacyV2CheckpointError(ValueError):
+  """Raised when restoring a deprecated Orbax V2 checkpoint without bypass."""
+
+
+def is_legacy_v2_checkpoints_allowed() -> bool:
+  """Returns whether `--allow_legacy_v2_checkpoints` is enabled."""
+  return (
+      ALLOW_LEGACY_V2_CHECKPOINTS.value
+      if flags.FLAGS.is_parsed()
+      else ALLOW_LEGACY_V2_CHECKPOINTS.default
+  )
+
+
+def _assert_v2_restore_allowed(
+    checkpoint_path: str,
+    *,
+    allow_legacy_v2: bool = False,
+) -> None:
+  """Raises LegacyV2CheckpointError if restoring V2 is not allowed."""
+  if not (allow_legacy_v2 or is_legacy_v2_checkpoints_allowed()):
+    raise LegacyV2CheckpointError(
+        f"Loading legacy flat-list Orbax V2 checkpoint at {checkpoint_path} is"
+        " disabled by default. Please migrate this checkpoint to Orbax V3"
+        " (KerasOrbaxCheckpointManagerV3), or pass"
+        " --allow_legacy_v2_checkpoints as an emergency bypass."
+    )
+
+
 def _restore_v2_weights(
     checkpoint_path: str,
     variables: Mapping[str, Any],
@@ -1312,6 +1352,7 @@ def restore_keras_checkpoint(
     restore_optimizer_vars: bool = False,
     restore_model_epoch: bool = False,
     restore_iterations: bool = True,
+    allow_legacy_v2: bool = False,
 ) -> keras.Model:
   """Restores a Keras 3 Jax backend model from an Orbax checkpoint.
 
@@ -1343,18 +1384,23 @@ def restore_keras_checkpoint(
       checkpoint when `restore_optimizer_vars` is True. This is an optimizer
       variable used for controlling the learning rate schedule. Defaults to
       True.
+    allow_legacy_v2: Whether to allow restoring legacy V2 flat-list checkpoints
+      programmatically (e.g. during V2-to-V3 checkpoint migration) without
+      requiring `--allow_legacy_v2_checkpoints`. Defaults to False.
 
   Returns:
     A Keras model with the weights restored from the checkpoint. If the model
     was provided, a reference to the same model is returned.
 
   Raises:
-    ValueError: If the Keras backend is not "jax" or if the checkpoint does not
-      contain a model config and `model` is not provided.
+    ValueError: If the Keras backend is not "jax", if the checkpoint does not
+      contain a model config and `model` is not provided, if the specified
+      `epoch` is not found in the checkpoint directory, if the model is not
+      built when `restore_optimizer_vars` is True, or (via
+      `LegacyV2CheckpointError`) if the checkpoint is in legacy Orbax V2 format
+      and neither `allow_legacy_v2=True` nor `--allow_legacy_v2_checkpoints` is
+      set.
     FileNotFoundError: If no checkpoints are found in the checkpoint directory.
-    ValueError: If the specified `epoch` is not found in the checkpoint
-      directory.
-    ValueError: If the model is not built when `restore_optimizer_vars` is True.
   """
 
   if keras.backend.backend() != "jax":
@@ -1377,6 +1423,16 @@ def restore_keras_checkpoint(
         " `restore_keras_checkpoint` is only compatible with V2/V3 checkpoints."
         " Please use `restore_keras_model` instead."
     )
+  if version == CheckpointVersion.V2:
+    # Fail fast before deserializing/building the model or calling
+    # `prepare_sparsecore_restore` so rejected V2 restores neither allocate HBM
+    # weights nor leak active SparseCore restore state.
+    _assert_v2_restore_allowed(
+        checkpoint_path,
+        allow_legacy_v2=allow_legacy_v2,
+    )
+  elif version != CheckpointVersion.V3:
+    raise ValueError(f"Unsupported checkpoint version: {version}")
   is_v3 = version == CheckpointVersion.V3
 
   if model is None:
@@ -1482,7 +1538,11 @@ def restore_keras_checkpoint(
         variables, restored_state, restore_optimizer_vars
     )
   else:
-    _restore_v2_weights(checkpoint_path, variables, abstract_state)
+    _restore_v2_weights(
+        checkpoint_path,
+        variables,
+        abstract_state,
+    )
 
   sparsecore_checkpoint_utils.finish_sparsecore_restore(sparsecore_restores)
 

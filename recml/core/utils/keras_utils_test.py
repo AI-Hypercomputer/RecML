@@ -23,6 +23,7 @@ from unittest import mock
 
 from absl import flags
 from absl.testing import absltest
+from absl.testing import flagsaver
 from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
@@ -179,9 +180,10 @@ class KerasUtilsTest(parameterized.TestCase):
     if restore_with_checkpointer:
       checkpoint_manager.restore_model_variables(bert_pretrainer, 0)
     else:
-      keras_utils.restore_keras_checkpoint(
-          checkpoint_dir, model=bert_pretrainer, restore_optimizer_vars=True
-      )
+      with flagsaver.flagsaver(allow_legacy_v2_checkpoints=True):
+        keras_utils.restore_keras_checkpoint(
+            checkpoint_dir, model=bert_pretrainer, restore_optimizer_vars=True
+        )
 
     checkpoint_manager.close()
 
@@ -266,9 +268,10 @@ class KerasUtilsTest(parameterized.TestCase):
     if restore_with_checkpointer:
       checkpoint_manager.restore_model_variables(bert_pretrainer, 0)
     else:
-      keras_utils.restore_keras_checkpoint(
-          checkpoint_dir, model=bert_pretrainer, restore_optimizer_vars=True
-      )
+      with flagsaver.flagsaver(allow_legacy_v2_checkpoints=True):
+        keras_utils.restore_keras_checkpoint(
+            checkpoint_dir, model=bert_pretrainer, restore_optimizer_vars=True
+        )
 
     checkpoint_manager.close()
 
@@ -345,7 +348,8 @@ class KerasUtilsTest(parameterized.TestCase):
         )
     )
 
-    restored_model = keras_utils.restore_keras_checkpoint(checkpoint_dir)
+    with flagsaver.flagsaver(allow_legacy_v2_checkpoints=True):
+      restored_model = keras_utils.restore_keras_checkpoint(checkpoint_dir)
     preds_after_restoration = restored_model(dummy_inputs)
 
     for expected, observed in zip(
@@ -384,7 +388,8 @@ class KerasUtilsTest(parameterized.TestCase):
         )
     )
 
-    restored_model = keras_utils.restore_keras_checkpoint(checkpoint_dir)
+    with flagsaver.flagsaver(allow_legacy_v2_checkpoints=True):
+      restored_model = keras_utils.restore_keras_checkpoint(checkpoint_dir)
     preds_after_restoration = restored_model(dummy_inputs)
 
     for expected, observed in zip(
@@ -514,7 +519,8 @@ class KerasUtilsTest(parameterized.TestCase):
     checkpoint_manager.close()
     flat_checkpoint_dir = os.path.join(checkpoint_dir, "1")
 
-    restored_model = keras_utils.restore_keras_checkpoint(flat_checkpoint_dir)
+    with flagsaver.flagsaver(allow_legacy_v2_checkpoints=True):
+      restored_model = keras_utils.restore_keras_checkpoint(flat_checkpoint_dir)
     preds_after_restoration = restored_model(dummy_inputs)
 
     np.testing.assert_allclose(preds, preds_after_restoration)
@@ -906,13 +912,14 @@ class KerasUtilsTest(parameterized.TestCase):
           restore_iterations=restore_iterations,
       )
     else:
-      keras_utils.restore_keras_checkpoint(
-          checkpoint_dir,
-          model=target_bert_pretrainer,
-          restore_optimizer_vars=restore_optimizer_vars,
-          restore_model_epoch=restore_steps,
-          restore_iterations=restore_iterations,
-      )
+      with flagsaver.flagsaver(allow_legacy_v2_checkpoints=True):
+        keras_utils.restore_keras_checkpoint(
+            checkpoint_dir,
+            model=target_bert_pretrainer,
+            restore_optimizer_vars=restore_optimizer_vars,
+            restore_model_epoch=restore_steps,
+            restore_iterations=restore_iterations,
+        )
 
     self.assertEqual(
         target_bert_pretrainer.optimizer.iterations.value, expected_iterations
@@ -2280,7 +2287,9 @@ class KerasOrbaxCheckpointUtilsTest(absltest.TestCase):
     # and frees existing variable buffers before loading.
     old_kernel_value = model.layers[0].kernel.value
     with self.assertLogs(logger="absl", level="WARNING") as v2_log:
-      keras_utils.restore_keras_checkpoint(v2_dir, model=model)
+      keras_utils.restore_keras_checkpoint(
+          v2_dir, model=model, allow_legacy_v2=True
+      )
     self.assertTrue(old_kernel_value.is_deleted())
     self.assertRegex(
         "\n".join(v2_log.output), r"Orbax V2.*deprecated.*Orbax V3"
@@ -2315,11 +2324,69 @@ class KerasOrbaxCheckpointUtilsTest(absltest.TestCase):
         "_restore_state_pytree",
         autospec=True,
         return_value=mismatched_state,
-    ):
-      with self.assertRaises(ValueError):
+    ) as mock_restore:
+      with self.assertRaisesRegex(ValueError, "dictionary key mismatch"):
         keras_utils._restore_v2_weights(
-            "/unused/v2/ckpt", variables, abstract_state={}
+            "/unused/v2/ckpt",
+            variables,
+            abstract_state={},
         )
+    mock_restore.assert_called_once()
+
+  def test_restore_v2_checkpoint_requires_bypass_flag(self):
+    v2_dir = os.path.join(self.create_tempdir().full_path, "checkpoints")
+    model = keras.Sequential(
+        [keras.layers.Dense(1, name="dense")], name="model"
+    )
+    model.compile(optimizer="sgd")
+    model.build((1, 1))
+    model.optimizer.build(model.trainable_variables)
+    model.layers[0].kernel.assign(np.array([[3.5]], dtype=np.float32))
+
+    v2_mgr = keras_utils.KerasOrbaxCheckpointManagerV2(
+        checkpoint_dir=v2_dir, max_to_keep=1, save_interval_epochs=1
+    )
+    v2_mgr.save_model_variables(model, epoch=1)
+    v2_mgr.wait_until_finished()
+    v2_mgr.close()
+
+    target = keras.Sequential(
+        [keras.layers.Dense(1, name="dense")], name="model"
+    )
+    target.compile(optimizer="sgd")
+    target.build((1, 1))
+    target.optimizer.build(target.trainable_variables)
+
+    with self.assertRaisesRegex(
+        keras_utils.LegacyV2CheckpointError, "allow_legacy_v2_checkpoints"
+    ):
+      keras_utils.restore_keras_checkpoint(v2_dir, model=target, epoch=1)
+
+    with mock.patch.object(
+        keras_utils.flags.FlagValues,
+        "is_parsed",
+        autospec=True,
+        return_value=False,
+    ):
+      self.assertFalse(keras_utils.is_legacy_v2_checkpoints_allowed())
+      with self.assertRaisesRegex(
+          keras_utils.LegacyV2CheckpointError, "allow_legacy_v2_checkpoints"
+      ):
+        keras_utils.restore_keras_checkpoint(v2_dir, model=target, epoch=1)
+
+    keras_utils.restore_keras_checkpoint(
+        v2_dir, model=target, epoch=1, allow_legacy_v2=True
+    )
+    np.testing.assert_allclose(
+        target.layers[0].kernel.numpy(), np.array([[3.5]], dtype=np.float32)
+    )
+
+    target.layers[0].kernel.assign(np.array([[0.0]], dtype=np.float32))
+    with flagsaver.flagsaver(allow_legacy_v2_checkpoints=True):
+      keras_utils.restore_keras_checkpoint(v2_dir, model=target, epoch=1)
+    np.testing.assert_allclose(
+        target.layers[0].kernel.numpy(), np.array([[3.5]], dtype=np.float32)
+    )
 
   def test_restore_v3_checkpoint_missing_shared_variable_map_fails(self):
     manager = keras_utils.KerasOrbaxCheckpointManagerV3(
