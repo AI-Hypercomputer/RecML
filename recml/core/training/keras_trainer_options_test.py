@@ -186,6 +186,40 @@ class KerasTrainerOptionsTest(parameterized.TestCase):
     self.assertEmpty(exported)
 
   @parameterized.parameters(
+      dict(method="train", export_on_all_hosts=False, expect_export=False),
+      dict(method="train", export_on_all_hosts=True, expect_export=True),
+      dict(
+          method="train_and_evaluate",
+          export_on_all_hosts=False,
+          expect_export=False,
+      ),
+      dict(
+          method="train_and_evaluate",
+          export_on_all_hosts=True,
+          expect_export=True,
+      ),
+  )
+  def test_export_on_non_chief_host(
+      self, method, export_on_all_hosts, expect_export
+  ):
+    trainer = _trainer(self._tmpdir, export_on_all_hosts=export_on_all_hosts)
+    model = _DummyModel()
+    exported = []
+    task = _task(model, exported)
+    task.create_dataset = lambda training: tf.data.Dataset.from_tensor_slices(
+        np.zeros((10, 1), dtype=np.float32)
+    )
+
+    with mock.patch.object(
+        jax, "process_index", return_value=1, autospec=True
+    ):
+      history = getattr(trainer, method)(task)
+
+    self.assertLen(model.seen_in_fit, 1)
+    self.assertEqual(history, "fit_history" if expect_export else None)
+    self.assertEqual(exported, [(model, self._tmpdir)] if expect_export else [])
+
+  @parameterized.parameters(
       dict(device_prefetch_depth=2),
       dict(skip_batch_logs=True),
       dict(fold_batch_leaves=True),

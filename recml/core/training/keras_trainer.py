@@ -97,9 +97,14 @@ class KerasTask(abc.ABC):
   def export_model(self, model: keras.Model, model_dir: str):
     """Exports a Keras model.
 
-    By default, the model is exported to '{model_dir}/model.keras' in Keras
-    format, which is lossless. It can easily be loaded using
-    `keras.saving.load_model` and re-exported.
+    By default on the JAX backend, `KerasTrainer` calls `export_model` only on
+    `jax.process_index() == 0` and returns early on non-primary hosts. Tasks
+    whose `export_model` runs multi-host collective operations (such as
+    `orbax.checkpoint.CheckpointManager.save` or all-gathering sharded arrays)
+    must set `export_on_all_hosts=True` on `KerasTrainer` so all hosts
+    participate instead of entering JAX distributed shutdown early and
+    deadlocking, and guard any non-collective file writes to `model_dir`
+    with `jax.process_index() == 0`. The default implementation is a no-op.
 
     Args:
       model: The Keras model constructed by `create_model`.
@@ -136,6 +141,7 @@ class KerasTrainer(core.Trainer[KerasTask]):
       zero_copy_batches: bool = False,
       fold_state_max_leaf_size: int = 0,
       fold_step_logs: bool = False,
+      export_on_all_hosts: bool = False,
   ):
     """Initializes the instance.
 
@@ -205,6 +211,16 @@ class KerasTrainer(core.Trainer[KerasTask]):
         log has one element, so fewer arrays come back from each step. One-
         element logs then come back as scalars. Not applied in
         `train_and_evaluate`. Defaults to False.
+      export_on_all_hosts: During `train` and `train_and_evaluate` on the JAX
+        backend, invoke `task.export_model` on every host and return `history`
+        from each, instead of returning `None` early on
+        `jax.process_index() != 0`. Ignored on other backends, which always
+        export. Keep `False` (the default) for single-host exporters (for
+        example, SavedModel or Keras file writes to a shared directory). Set
+        `True` when `task.export_model` runs multi-host collectives (such as
+        `orbax.checkpoint.CheckpointManager.save` or all-gathering sharded
+        weights), where skipping non-primary hosts causes a cross-barrier
+        deadlock with JAX distributed shutdown.
       resume_training_launcher: Launcher to resume training.
       enable_xmanager_measurements: Whether to enable XManager measurements.
       enable_autoxprof: Whether to enable AutoXprof.
@@ -260,6 +276,7 @@ class KerasTrainer(core.Trainer[KerasTask]):
     self._zero_copy_batches = zero_copy_batches
     self._fold_state_max_leaf_size = fold_state_max_leaf_size
     self._fold_step_logs = fold_step_logs
+    self._export_on_all_hosts = export_on_all_hosts
     self._marker_path = os.path.join(
         model_dir, core.TRAINING_COMPLETE_MARKER_FILE
     )
@@ -410,6 +427,14 @@ class KerasTrainer(core.Trainer[KerasTask]):
     val_logs["val_steps_per_second"] = steps_per_second
     return val_logs
 
+  def _should_export_model(self) -> bool:
+    """Returns whether this host exports the model after training."""
+    return (
+        self._export_on_all_hosts
+        or keras.backend.backend() != "jax"
+        or jax.process_index() == 0
+    )
+
   def train(self, task: KerasTask) -> core.Logs:
     """Trains a Keras model."""
     dataset = task.create_dataset(
@@ -465,7 +490,7 @@ class KerasTrainer(core.Trainer[KerasTask]):
       )
     model.summary(print_fn=logging.info)
 
-    if keras.backend.backend() == "jax" and jax.process_index() != 0:
+    if not self._should_export_model():
       return
     task.export_model(model, self._model_dir)
     return history
@@ -554,7 +579,7 @@ class KerasTrainer(core.Trainer[KerasTask]):
     )
     model.summary(print_fn=logging.info)
 
-    if keras.backend.backend() == "jax" and jax.process_index() != 0:
+    if not self._should_export_model():
       return
     task.export_model(model, self._model_dir)
     return history
