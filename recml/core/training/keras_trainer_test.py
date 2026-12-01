@@ -13,6 +13,8 @@
 # limitations under the License.
 """Tests for Jax training library."""
 
+import gc
+import importlib
 import os
 from typing import Any
 from unittest import mock
@@ -69,6 +71,33 @@ class _MarkerCallback(keras_utils.MetricsCallback):
 
   def on_test_end(self, logs=None):
     self._record(logs, "custom/marker", 7.0)
+
+
+class _PyFuncKerasTask(_KerasTask):
+  """Task using an infinite `tf.data` pipeline with `tf.numpy_function`."""
+
+  def create_dataset(
+      self, training: bool, eval_name: str | None = None
+  ) -> tf.data.Dataset:
+    del training, eval_name
+
+    def _transform(x):
+      val = x.astype("float32")
+      return val, (0.1 * val + 3.0).astype("float32")
+
+    def _map_fn(x: tf.Tensor) -> tuple[tf.Tensor, tf.Tensor]:
+      feat, label = tf.numpy_function(_transform, [x], [tf.float32, tf.float32])
+      feat.set_shape(())
+      label.set_shape(())
+      return feat, label
+
+    return (
+        tf.data.Dataset.range(100)
+        .repeat()
+        .map(_map_fn, num_parallel_calls=2)
+        .batch(2)
+        .prefetch(tf.data.AUTOTUNE)
+    )
 
 
 class KerasTrainerTest(parameterized.TestCase):
@@ -271,6 +300,69 @@ class KerasTrainerTest(parameterized.TestCase):
     core.run_experiment(experiment, core.Trainer.Mode.EVAL)
 
     self.assertEqual(experiment.task.eval_model_kwargs, {})
+
+  @parameterized.named_parameters(
+      {"testcase_name": "train", "mode": core.Trainer.Mode.TRAIN},
+      {"testcase_name": "eval", "mode": core.Trainer.Mode.EVAL},
+      {
+          "testcase_name": "train_and_eval",
+          "mode": core.Trainer.Mode.TRAIN_AND_EVAL,
+      },
+  )
+  def test_reclaims_cyclic_tf_data_iterators_before_return(
+      self, mode: core.Trainer.Mode
+  ):
+    if keras.backend.backend() != "jax":
+      self.skipTest("JAXEpochIterator cycle only applies to the Jax backend.")
+
+    jax_keras_trainer = importlib.import_module("keras.src.backend.jax.trainer")
+    if not hasattr(
+        jax_keras_trainer.JAXEpochIterator, "_one_batch_ahead_iterator"
+    ):
+      self.skipTest(
+          "Keras version does not define"
+          " JAXEpochIterator._one_batch_ahead_iterator."
+      )
+    orig_get_iterator = jax_keras_trainer.JAXEpochIterator._get_iterator  # pylint: disable=protected-access
+
+    def _one_batch_ahead_get_iterator(epoch_iter):
+      return epoch_iter._one_batch_ahead_iterator(orig_get_iterator(epoch_iter))  # pylint: disable=protected-access
+
+    trainer = keras_trainer.KerasTrainer(
+        distribution=keras.distribution.DataParallel(),
+        train_steps=4,
+        steps_per_eval=2,
+        steps_per_loop=2,
+        model_dir=self.create_tempdir().full_path,
+    )
+    experiment = core.Experiment(_PyFuncKerasTask(), trainer)
+
+    gc.collect()
+    pre_existing_iterators = {
+        id(obj) for obj in gc.get_objects() if isinstance(obj, tf.data.Iterator)
+    }
+    gc.disable()
+    self.addCleanup(gc.enable)
+    with mock.patch.object(
+        jax_keras_trainer.JAXEpochIterator,
+        "_get_iterator",
+        _one_batch_ahead_get_iterator,
+    ):
+      core.run_experiment(experiment, mode)
+
+    leaked_iterators = [
+        obj
+        for obj in gc.get_objects()
+        if isinstance(obj, tf.data.Iterator)
+        and id(obj) not in pre_existing_iterators
+    ]
+    leaked_epoch_iterators = [
+        obj
+        for obj in gc.get_objects()
+        if isinstance(obj, jax_keras_trainer.JAXEpochIterator)
+    ]
+    self.assertEmpty(leaked_iterators)
+    self.assertEmpty(leaked_epoch_iterators)
 
   def test_legacy_checkpoint_format_deprecated(self):
     model_dir = self.create_tempdir().full_path

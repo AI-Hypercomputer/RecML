@@ -466,28 +466,37 @@ class KerasTrainer(core.Trainer[KerasTask]):
       from recml.core.training import zero_copy_batches as zero_copy_batches_lib  # pylint: disable=g-import-not-at-top
 
       fit_data = zero_copy_batches_lib.zero_copy_adapter(dataset)
-    with (
-        batch_folding.model_unfold_scope(model, unfold),
-        state_folding.model_state_folding_scope(
-            model,
-            max_leaf_size=(
-                self._fold_state_max_leaf_size
-                if keras.backend.backend() == "jax"
-                else 0
-            ),
-            fold_logs=self._fold_step_logs,
-        ),
-        device_prefetch.model_prefetch_scope(
-            model, depth=self._device_prefetch_depth
-        ),
-    ):
-      history = model.fit(
-          fit_data,
-          epochs=epochs,
-          steps_per_epoch=self._steps_per_loop,
-          callbacks=callbacks,
-          initial_epoch=1,
-      )
+    try:
+      with (
+          batch_folding.model_unfold_scope(model, unfold),
+          state_folding.model_state_folding_scope(
+              model,
+              max_leaf_size=(
+                  self._fold_state_max_leaf_size
+                  if keras.backend.backend() == "jax"
+                  else 0
+              ),
+              fold_logs=self._fold_step_logs,
+          ),
+          device_prefetch.model_prefetch_scope(
+              model, depth=self._device_prefetch_depth
+          ),
+      ):
+        history = model.fit(
+            fit_data,
+            epochs=epochs,
+            steps_per_epoch=self._steps_per_loop,
+            callbacks=callbacks,
+            initial_epoch=1,
+        )
+    finally:
+      # Break cyclic Keras epoch iterator generators (such as
+      # `_one_batch_ahead_iterator` on accelerators) so `tf.data` iterators
+      # and background `PyFunc` worker threads shut down before interpreter
+      # finalization. This reclaims them on normal return; if `model.fit`
+      # raises, the propagating exception's traceback still references the
+      # epoch iterator until the exception is cleared.
+      gc.collect()
     model.summary(print_fn=logging.info)
 
     if not self._should_export_model():
@@ -511,24 +520,30 @@ class KerasTrainer(core.Trainer[KerasTask]):
           if isinstance(cbk, keras_utils.EpochSummaryCallback)
       ]
       epoch_start_time = time.time()
-      history = model.evaluate(
-          dataset,
-          steps=self._steps_per_eval,
-          callbacks=self.eval_callbacks,
-          return_dict=True,
-      )
-      epoch_dt = time.time() - epoch_start_time
+      try:
+        history = model.evaluate(
+            dataset,
+            steps=self._steps_per_eval,
+            callbacks=self.eval_callbacks,
+            return_dict=True,
+        )
+        epoch_dt = time.time() - epoch_start_time
+      finally:
+        gc.collect()
       steps_per_second = self._steps_per_eval / epoch_dt  # pyrefly: ignore[unsupported-operation]
       tb_cbk.on_epoch_end(
           0, self._val_logs(history, self.eval_callbacks, steps_per_second)
       )
       return history
 
-    return model.evaluate(
-        dataset,
-        steps=self._steps_per_eval,
-        callbacks=self.eval_callbacks,
-    )
+    try:
+      return model.evaluate(
+          dataset,
+          steps=self._steps_per_eval,
+          callbacks=self.eval_callbacks,
+      )
+    finally:
+      gc.collect()
 
   def train_and_evaluate(self, task: KerasTask) -> core.Logs:
     """Trains and evaluates a Keras model."""
@@ -567,16 +582,19 @@ class KerasTrainer(core.Trainer[KerasTask]):
           " `train_and_evaluate`."
       )
 
-    history = model.fit(
-        train_dataset,
-        validation_data=eval_dataset,
-        epochs=self._train_epochs + 1,
-        steps_per_epoch=self._steps_per_loop,
-        # Explicitly set to None for deterministic evaluation.
-        validation_steps=None,
-        callbacks=callbacks,
-        initial_epoch=1,
-    )
+    try:
+      history = model.fit(
+          train_dataset,
+          validation_data=eval_dataset,
+          epochs=self._train_epochs + 1,
+          steps_per_epoch=self._steps_per_loop,
+          # Explicitly set to None for deterministic evaluation.
+          validation_steps=None,
+          callbacks=callbacks,
+          initial_epoch=1,
+      )
+    finally:
+      gc.collect()
     model.summary(print_fn=logging.info)
 
     if not self._should_export_model():
