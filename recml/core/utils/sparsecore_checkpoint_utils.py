@@ -48,23 +48,29 @@ once keras_rs `DistributedEmbedding` supports resharding SparseCore tables and
 optimizer slots across TPU topologies.
 """
 
-from collections.abc import Mapping, Sequence
-import copy
+from collections.abc import Callable, Mapping, Sequence
 import dataclasses
 import math
 import os
-from typing import Any, NamedTuple, cast
+from typing import Any, NamedTuple
 
 from absl import logging
 from etils import epath
 import jax
 from jax.experimental import layout as jax_layout
+import jax.numpy as jnp
 from jax_tpu_embedding.sparsecore.lib.nn import embedding as jte_embedding
 from jax_tpu_embedding.sparsecore.lib.nn import embedding_spec
 from jax_tpu_embedding.sparsecore.lib.nn import table_stacking as jte_table_stacking
 import keras
 import numpy as np
 import orbax.checkpoint as ocp
+
+# Target padded byte size of one global vocabulary chunk during cross-topology
+# SparseCore resharding. Accounts for TPU 128-lane minor-dimension padding so
+# XLA temporary HBM stays bounded even for large, narrow stacked tables.
+_RESHARD_CHUNK_TARGET_BYTES = 32 * 1024 * 1024
+_TPU_MINOR_TILE_SIZE = 128
 
 # Checkpoint item keys matching `keras_utils` (kept private here to avoid a
 # circular dependency with `keras_utils`).
@@ -125,6 +131,307 @@ def settings_in_stack(
   )
 
 
+def _chunk_logical_rows(
+    src_num_shards: int,
+    dst_num_shards: int,
+    stack_dim: int,
+    dtype: Any,
+) -> int:
+  """Returns a logical-row chunk size aligned to both SparseCore topologies.
+
+  Because mod-sharding repeats every `lcm(src_num_shards, dst_num_shards)`
+  logical rows, any multiple of that period maps an exact slice of source rows
+  per shard to an exact slice of destination rows per shard.
+
+  Args:
+    src_num_shards: Number of SparseCore shards in the source topology.
+    dst_num_shards: Number of SparseCore shards in the destination topology.
+    stack_dim: Padded embedding dimension of the stacked table.
+    dtype: Element dtype of the stacked tensor.
+
+  Returns:
+    Chunk size in logical rows, always a positive multiple of
+    `lcm(src_num_shards, dst_num_shards)`.
+  """
+  period = math.lcm(src_num_shards, dst_num_shards)
+  # Account for TPU 128-lane minor-dimension padding so narrow tables stay
+  # within `_RESHARD_CHUNK_TARGET_BYTES`.
+  padded_dim = (
+      math.ceil(stack_dim / _TPU_MINOR_TILE_SIZE) * _TPU_MINOR_TILE_SIZE
+  )
+  padded_row_bytes = padded_dim * np.dtype(dtype).itemsize
+  max_rows = max(1, _RESHARD_CHUNK_TARGET_BYTES // padded_row_bytes)
+  return max(1, max_rows // period) * period
+
+
+def _reshard_chunk(
+    src_chunk: jax.Array,
+    *,
+    num_valid_rows: int,
+    embedding_dim: int,
+    src_rotation: int,
+    dst_num_shards: int,
+    dst_rotation: int,
+) -> jax.Array:
+  """Converts a `[src_shards, src_rows, stack_dim]` chunk to destination layout.
+
+  Un-rotates and un-mod-shards `src_chunk` into logical rows, keeps the first
+  `num_valid_rows` rows and `embedding_dim` columns, zero-pads to a multiple of
+  `dst_num_shards` rows and `stack_dim` columns, and mod-shards and rotates for
+  the destination topology.
+
+  Args:
+    src_chunk: Source shard chunk of shape `[src_shards, src_rows, stack_dim]`.
+    num_valid_rows: Number of valid logical rows in `src_chunk`.
+    embedding_dim: Unpadded embedding dimension of the logical table.
+    src_rotation: Shard rotation of the table in the source stack.
+    dst_num_shards: Number of SparseCore shards in the destination topology.
+    dst_rotation: Shard rotation of the table in the destination stack.
+
+  Returns:
+    Destination shard chunk of shape `[dst_num_shards, dst_rows, stack_dim]`.
+  """
+  stack_dim = src_chunk.shape[-1]
+  unrotated = jnp.roll(src_chunk, -src_rotation, axis=0)
+  logical = jnp.swapaxes(unrotated, 0, 1).reshape(-1, stack_dim)
+  if logical.shape[0] > num_valid_rows:
+    logical = logical[:num_valid_rows]
+
+  dst_rows_per_shard = math.ceil(num_valid_rows / dst_num_shards)
+  row_pad = dst_rows_per_shard * dst_num_shards - num_valid_rows
+  col_pad = stack_dim - embedding_dim
+  if row_pad or col_pad:
+    logical = jnp.pad(
+        logical[:, :embedding_dim],
+        ((0, row_pad), (0, col_pad)),
+        constant_values=jnp.asarray(0, dtype=src_chunk.dtype),
+    )
+
+  sharded = jnp.swapaxes(logical.reshape(-1, dst_num_shards, stack_dim), 0, 1)
+  return jnp.roll(sharded, dst_rotation, axis=0)
+
+
+def _build_reshard_fn(
+    stacked_array: jax.Array,
+    table_stack: Sequence[embedding_spec.TableSpec],
+    *,
+    src_num_shards: int,
+    src_num_sc_per_device: int,
+    dst_num_shards: int,
+    dst_num_sc_per_device: int,
+    out_sharding: jax.sharding.Sharding | jax_layout.Format,
+) -> Callable[[jax.Array], jax.Array]:
+  """Builds a jitted chunked cross-topology SparseCore resharding function.
+
+  Uses a 2D `jax.shard_map` so both the source and destination stacks stay in
+  their 2D `[local_rows, stack_dim]` device shards without reshaping full stacks
+  to 3D, and cross-device communication is scoped strictly to one small chunk at
+  a time. The returned callable is specialized to `stacked_array`'s `(shape,
+  dtype, sharding)` (including buffer donation eligibility) and may be reused
+  across variables in the same stack matching that key (e.g. table and optimizer
+  slots).
+
+  Args:
+    stacked_array: Representative stacked array to specialize the compiled
+      reshard function for.
+    table_stack: Destination `TableSpec`s of the stack.
+    src_num_shards: Total number of SparseCores of the source topology.
+    src_num_sc_per_device: SparseCores per chip of the source topology.
+    dst_num_shards: Total number of SparseCores of the destination topology.
+    dst_num_sc_per_device: SparseCores per chip of the destination topology.
+    out_sharding: Output `Sharding` or `jax_layout.Format`.
+
+  Returns:
+    A jitted function mapping a source-layout stacked array to destination
+    layout.
+
+  Raises:
+    ValueError: If `table_stack`'s stacking layout differs from the recomputed
+      destination layout.
+  """
+  # TODO(b/576848327): Replace with keras_rs's cross-topology resharding once
+  # supported.
+  dst_settings = settings_in_stack(
+      table_stack, dst_num_shards, dst_num_sc_per_device
+  )
+  for spec in table_stack:
+    if spec.setting_in_stack != dst_settings[spec.name]:
+      raise ValueError(
+          f"Unexpected SparseCore stacking layout for table '{spec.name}':"
+          f" {spec.setting_in_stack} != {dst_settings[spec.name]}. Cannot"
+          " reshard the checkpoint across TPU topologies."
+      )
+  src_settings = settings_in_stack(
+      table_stack, src_num_shards, src_num_sc_per_device
+  )
+  dst_stack_vocab_size = table_stack[0].stacked_table_spec.stack_vocab_size
+
+  dst_sharding = (
+      out_sharding.sharding
+      if isinstance(out_sharding, jax_layout.Format)
+      else out_sharding
+  )
+  src_shape = (int(stacked_array.shape[0]), int(stacked_array.shape[1]))
+  stack_dim = src_shape[-1]
+  dst_shape = (dst_stack_vocab_size, stack_dim)
+  is_jax_array = isinstance(stacked_array, jax.Array)
+  chunk_rows = _chunk_logical_rows(
+      src_num_shards, dst_num_shards, stack_dim, stacked_array.dtype
+  )
+
+  ref_sharding = dst_sharding
+  if not isinstance(ref_sharding, jax.sharding.Sharding) and is_jax_array:
+    ref_sharding = stacked_array.sharding
+  if isinstance(ref_sharding, jax.sharding.NamedSharding):
+    devices = ref_sharding.mesh.devices.reshape(-1)
+  elif isinstance(ref_sharding, jax.sharding.Sharding):
+    devices = np.array(sorted(ref_sharding.device_set, key=lambda d: d.id))
+  else:
+    devices = np.array(jax.devices()[:1])
+
+  num_devices = devices.size
+  dst_groups = math.gcd(dst_num_shards, num_devices)
+  src_groups = math.gcd(src_num_shards, dst_groups)
+  sub_groups = dst_groups // src_groups
+  rep_groups = num_devices // dst_groups
+  if num_devices > 1 and src_groups == 1:
+    logging.warning(
+        "Cannot shard source SparseCore stack (src_num_shards=%d) across %d"
+        " devices; replicating source stack before chunked resharding.",
+        src_num_shards,
+        num_devices,
+    )
+
+  smap_mesh = jax.sharding.Mesh(
+      devices.reshape(src_groups, sub_groups, rep_groups),
+      ("src", "sub", "rep"),
+  )
+  src_rows_per_sc = src_shape[0] // src_num_shards
+  dst_rows_per_sc = dst_stack_vocab_size // dst_num_shards
+  local_src_shards = src_num_shards // src_groups
+  local_dst_shards = dst_num_shards // dst_groups
+  chunk_src_rows = chunk_rows // src_num_shards
+  chunk_dst_rows = chunk_rows // dst_num_shards
+
+  def _reshard_local(local_src: jax.Array) -> jax.Array:
+    local_dst = jnp.zeros(
+        (local_dst_shards * dst_rows_per_sc, stack_dim), local_src.dtype
+    )
+    dst_pid = jax.lax.axis_index("src") * sub_groups + jax.lax.axis_index("sub")
+
+    def _reshard_table(
+        acc: jax.Array, spec: embedding_spec.TableSpec
+    ) -> jax.Array:
+      src_setting = src_settings[spec.name]
+      dst_setting = spec.setting_in_stack
+      num_full_chunks, rem_rows = divmod(spec.vocabulary_size, chunk_rows)
+
+      def _process_chunk(
+          cur: jax.Array,
+          src_start: jax.Array | int,
+          dst_start: jax.Array | int,
+          num_valid_rows: int,
+          src_rows: int,
+          dst_rows: int,
+      ) -> jax.Array:
+        # 1. Gather one small chunk across all source SparseCore shards.
+        local_chunk = jax.vmap(
+            lambda s: jax.lax.dynamic_slice(
+                local_src,
+                (s * src_rows_per_sc + src_start, 0),
+                (src_rows, stack_dim),
+            )
+        )(jnp.arange(local_src_shards))
+        src_chunk = (
+            jax.lax.all_gather(local_chunk, "src", axis=0, tiled=True)
+            if src_groups > 1
+            else local_chunk
+        )
+        # 2. Reshard the chunk from source to destination SparseCore layout.
+        dst_chunk = _reshard_chunk(
+            src_chunk,
+            num_valid_rows=num_valid_rows,
+            embedding_dim=spec.embedding_dim,
+            src_rotation=src_setting.shard_rotation,
+            dst_num_shards=dst_num_shards,
+            dst_rotation=dst_setting.shard_rotation,
+        )
+        # 3. Write only this device's destination SparseCore shards.
+        local_dst_chunk = jax.lax.dynamic_slice(
+            dst_chunk,
+            (dst_pid * local_dst_shards, 0, 0),
+            (local_dst_shards, dst_rows, stack_dim),
+        )
+        for d in range(local_dst_shards):
+          cur = jax.lax.dynamic_update_slice(
+              cur, local_dst_chunk[d], (d * dst_rows_per_sc + dst_start, 0)
+          )
+        return cur
+
+      if num_full_chunks > 0:
+        acc = jax.lax.fori_loop(
+            0,
+            num_full_chunks,
+            lambda i, cur: _process_chunk(
+                cur,
+                src_setting.row_offset_in_shard + i * chunk_src_rows,
+                dst_setting.row_offset_in_shard + i * chunk_dst_rows,
+                chunk_rows,
+                chunk_src_rows,
+                chunk_dst_rows,
+            ),
+            acc,
+        )
+      if rem_rows > 0:
+        acc = _process_chunk(
+            acc,
+            src_setting.row_offset_in_shard + num_full_chunks * chunk_src_rows,
+            dst_setting.row_offset_in_shard + num_full_chunks * chunk_dst_rows,
+            rem_rows,
+            math.ceil(rem_rows / src_num_shards),
+            math.ceil(rem_rows / dst_num_shards),
+        )
+      return acc
+
+    for spec in table_stack:
+      local_dst = _reshard_table(local_dst, spec)
+    return local_dst
+
+  reshard_body = jax.shard_map(
+      _reshard_local,
+      mesh=smap_mesh,
+      in_specs=jax.sharding.PartitionSpec("src", None),
+      out_specs=jax.sharding.PartitionSpec(("src", "sub"), None),
+      check_vma=False,
+  )
+
+  # XLA only reuses donated buffers of the size of the output buffers, and
+  # warns and keeps the others alive.
+  can_donate = (
+      is_jax_array
+      and isinstance(dst_sharding, jax.sharding.Sharding)
+      and math.prod(stacked_array.sharding.shard_shape(src_shape))
+      == math.prod(dst_sharding.shard_shape(dst_shape))
+  )
+  return jax.jit(
+      reshard_body,
+      out_shardings=out_sharding,
+      donate_argnums=0 if can_donate else (),
+  )
+
+
+def _run_reshard_fn(
+    reshard_fn: Callable[[jax.Array], jax.Array],
+    stacked_array: jax.Array,
+) -> jax.Array:
+  """Executes `reshard_fn` and releases `stacked_array` if not donated."""
+  is_jax_array = isinstance(stacked_array, jax.Array)
+  resharded = reshard_fn(stacked_array)
+  if is_jax_array and not stacked_array.is_deleted():
+    stacked_array.delete()
+  return resharded
+
+
 def reshard_stacked_array(
     stacked_array: jax.Array,
     table_stack: Sequence[embedding_spec.TableSpec],
@@ -137,13 +444,12 @@ def reshard_stacked_array(
 ) -> jax.Array:
   """Reshards a stacked SparseCore table or slot tensor across topologies.
 
-  Unstacks `stacked_array` (laid out for the source topology) into its logical
-  tables with `jte_table_stacking.unshard_and_unstack_tables`, then restacks
-  them for the destination topology of `table_stack` with
-  `jte_table_stacking.stack_and_shard_tables`, all in one `jax.jit`
-  computation. XLA shards the intermediate tables (whose vocab sizes need not
-  be divisible by the device count), so they stay distributed across the
-  devices of all hosts, and every process must call this in lockstep.
+  Processes each logical table of `stacked_array` (laid out for the source
+  topology) in bounded vocabulary chunks aligned to `lcm(src_num_shards,
+  dst_num_shards)` and writes them into the destination stack layout inside one
+  `jax.jit` computation. Keeping the input and output stacks sharded while
+  resharding one small chunk at a time prevents XLA from materializing the full
+  unsharded table in TPU HBM, and every process must call this in lockstep.
 
   `stacked_array` is consumed to reduce the peak memory usage: it is donated
   when its per-device shards have the size of the result's (otherwise XLA can't
@@ -172,63 +478,16 @@ def reshard_stacked_array(
       recomputed for the destination topology, e.g. because the
       jax_tpu_embedding stacking scheme changed.
   """
-  # TODO(b/576848327): Replace with keras_rs's cross-topology resharding once
-  # supported.
-  dst_settings = settings_in_stack(
-      table_stack, dst_num_shards, dst_num_sc_per_device
+  reshard_fn = _build_reshard_fn(
+      stacked_array,
+      table_stack,
+      src_num_shards=src_num_shards,
+      src_num_sc_per_device=src_num_sc_per_device,
+      dst_num_shards=dst_num_shards,
+      dst_num_sc_per_device=dst_num_sc_per_device,
+      out_sharding=out_sharding,
   )
-  for spec in table_stack:
-    if spec.setting_in_stack != dst_settings[spec.name]:
-      raise ValueError(
-          f"Unexpected SparseCore stacking layout for table '{spec.name}':"
-          f" {spec.setting_in_stack} != {dst_settings[spec.name]}. Cannot"
-          " reshard the checkpoint across TPU topologies."
-      )
-  src_settings = settings_in_stack(
-      table_stack, src_num_shards, src_num_sc_per_device
-  )
-  stacked_spec = table_stack[0].stacked_table_spec
-  stack_name = stacked_spec.stack_name
-  src_table_stack = []
-  for spec in table_stack:
-    src_spec = copy.copy(spec)
-    src_spec.setting_in_stack = src_settings[spec.name]
-    src_table_stack.append(src_spec)
-
-  def _reshard(stacked: jax.Array) -> jax.Array:
-    tables = jte_table_stacking.unshard_and_unstack_tables(
-        src_table_stack, {stack_name: stacked}, src_num_shards
-    )
-    restacked = jte_table_stacking.stack_and_shard_tables(
-        list(table_stack), tables, dst_num_shards, pad_value=0.0
-    )[stack_name]
-    restacked = cast(jax.Array, restacked)
-    return restacked.reshape(-1, stacked.shape[-1]).astype(stacked.dtype)
-
-  dst_sharding = (
-      out_sharding.sharding
-      if isinstance(out_sharding, jax_layout.Format)
-      else out_sharding
-  )
-  src_shape = tuple(stacked_array.shape)
-  dst_shape = (stacked_spec.stack_vocab_size, src_shape[-1])
-  # XLA only reuses donated buffers of the size of the output buffers, and
-  # warns and keeps the others alive.
-  is_jax_array = isinstance(stacked_array, jax.Array)
-  can_donate = (
-      is_jax_array
-      and isinstance(dst_sharding, jax.sharding.Sharding)
-      and math.prod(stacked_array.sharding.shard_shape(src_shape))
-      == math.prod(dst_sharding.shard_shape(dst_shape))
-  )
-  resharded = jax.jit(
-      _reshard,
-      out_shardings=out_sharding,
-      donate_argnums=0 if can_donate else (),
-  )(stacked_array)
-  if is_jax_array and not stacked_array.is_deleted():
-    stacked_array.delete()
-  return resharded
+  return _run_reshard_fn(reshard_fn, stacked_array)
 
 
 def row_sharding(
@@ -992,19 +1251,29 @@ def finish_sparsecore_restore(plans: Sequence[StackRestore]) -> None:
           plan.dst_num_sc_per_device,
           jax.process_count(),
       )
+    reshard_fn = None
+    reshard_key = None
     for var in plan.variables:
       var._layout = plan.layout  # pylint: disable=protected-access
       restored = var._value  # pylint: disable=protected-access
       if plan.needs_reshard or tuple(restored.shape) != tuple(var.shape):
-        restored = reshard_stacked_array(
-            restored,
-            plan.table_stack,
-            src_num_shards=plan.src_num_shards,
-            src_num_sc_per_device=plan.src_num_sc_per_device,
-            dst_num_shards=plan.dst_num_shards,
-            dst_num_sc_per_device=plan.dst_num_sc_per_device,
-            # The SparseCore `Format` (with its TPU tiling), so that
-            # `var.assign` doesn't copy the resharded stack to relayout it.
-            out_sharding=plan.layout.backend_layout,
+        key = (
+            tuple(restored.shape),
+            restored.dtype,
+            restored.sharding if isinstance(restored, jax.Array) else None,
         )
+        if reshard_fn is None or key != reshard_key:
+          reshard_fn = _build_reshard_fn(
+              restored,
+              plan.table_stack,
+              src_num_shards=plan.src_num_shards,
+              src_num_sc_per_device=plan.src_num_sc_per_device,
+              dst_num_shards=plan.dst_num_shards,
+              dst_num_sc_per_device=plan.dst_num_sc_per_device,
+              # The SparseCore `Format` (with its TPU tiling), so that
+              # `var.assign` doesn't copy the resharded stack to relayout it.
+              out_sharding=plan.layout.backend_layout,
+          )
+          reshard_key = key
+        restored = _run_reshard_fn(reshard_fn, restored)
       var.assign(restored)
