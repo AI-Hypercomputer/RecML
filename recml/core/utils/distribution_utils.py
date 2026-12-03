@@ -144,6 +144,14 @@ def fuse_table_grads_enabled() -> bool:
   )
 
 
+def is_sharded(variable: keras.Variable) -> bool:
+  """Returns whether the active distribution shards `variable` over the mesh."""
+  distribution = keras.distribution.distribution()
+  if distribution is None:
+    return False
+  return any(distribution.get_variable_layout(variable).axes)
+
+
 class FusedTableGradDataParallel(keras.distribution.DataParallel):
   """`DataParallel` that fuses gradients across reads of each replicated table.
 
@@ -217,19 +225,25 @@ def fused_table_grad_call(
 ) -> Any:
   """Calls `fn(table, *batch_args)` on each device and fuses table gradients.
 
-  The table must be replicated. Each device gets its own copy, and all calls on
-  the table in the same trace share that copy. So each device adds up the table
+  For a replicated table, each device gets its own copy, and all calls on the
+  table in the same trace share that copy. So each device adds up the table
   gradients of all calls, and one all-reduce per table sums them across
   devices. All calls on a table must run at the same trace level (see
   `_shared_table_copies`).
 
+  For a sharded table (for example vocabulary rows sharded under FSDP), each
+  device all-gathers the table. Only the table and its gradient then move
+  between devices, not batch-sized activations or logits. Calls on a sharded
+  table do not share the gathered table yet, so each call reduces its own table
+  gradient.
+
   Under a Keras autocast scope, `fn` gets the table in the scope's dtype, but
-  the gradient is still all-reduced in the variable dtype.
+  the table and its gradient move between devices in the variable dtype.
 
   Args:
     fn: A function of the full table and the local batch shards. Each output row
       must depend only on the same row of the batch args.
-    table: A replicated table variable.
+    table: A table variable, replicated or sharded by the active distribution.
     *batch_args: Arrays whose dim 0 is the global batch.
 
   Returns:
@@ -238,17 +252,11 @@ def fused_table_grad_call(
   Raises:
     ValueError: If no Keras distribution is active or the batch axis cannot be
       determined.
-    NotImplementedError: If the active distribution shards the table.
   """
   distribution = keras.distribution.distribution()
   if distribution is None:
     raise ValueError(
         'fused_table_grad_call requires an active Keras distribution.'
-    )
-  # TODO(jinchi): Support sharded (FSDP) tables.
-  if any(distribution.get_variable_layout(table).axes):
-    raise NotImplementedError(
-        'fused_table_grad_call supports only replicated tables.'
     )
   abstract_mesh = get_abstract_mesh()
   batch_axis = resolve_batch_axis(abstract_mesh)
@@ -256,35 +264,50 @@ def fused_table_grad_call(
     raise ValueError(
         'Could not determine batch axis for fused_table_grad_call.'
     )
+  table_axes = tuple(distribution.get_variable_layout(table).axes)
 
-  # Read the table in its variable dtype and cast inside `fn`, so the gradient
-  # is all-reduced in that dtype rather than in bf16.
+  # Read the table in its variable dtype and cast inside `fn`, so the table and
+  # its gradient move between devices in that dtype rather than in bf16.
   autocast_scope = keras_variables.get_autocast_scope()
   with keras_variables.AutocastScope(None):
     table_value = keras.ops.convert_to_tensor(table)
 
+  # The mesh axis to all-gather each table dim over on every device.
+  gather_axes: tuple[Any, ...] = ()
   if abstract_mesh is not None and isinstance(table_value, jax.core.Tracer):
     mesh = abstract_mesh
-    batch_axes = batch_axis if isinstance(batch_axis, tuple) else (batch_axis,)
-    axis_sizes = dict(
-        zip(abstract_mesh.axis_names, abstract_mesh.axis_sizes, strict=True)
-    )
-    table_value = _shared_table_copies(
-        table, table_value, math.prod(axis_sizes[axis] for axis in batch_axes)
-    )
-    table_spec = jax.P(batch_axis)
+    if any(table_axes):
+      # TODO(jinchi): Share the gathered table between calls on a sharded table.
+      table_spec = jax.P(*table_axes)
+      gather_axes = table_axes
+    else:
+      batch_axes = (
+          batch_axis if isinstance(batch_axis, tuple) else (batch_axis,)
+      )
+      axis_sizes = dict(
+          zip(abstract_mesh.axis_names, abstract_mesh.axis_sizes, strict=True)
+      )
+      table_value = _shared_table_copies(
+          table, table_value, math.prod(axis_sizes[axis] for axis in batch_axes)
+      )
+      table_spec = jax.P(batch_axis)
   else:
     # Eager `shard_map` on an `AbstractMesh` rejects inputs without a
     # `NamedSharding`, so eager calls use the concrete mesh and one table.
     mesh = distribution.device_mesh.backend_mesh
     table_spec = jax.P()
 
-  def local_fn(full_table, *local_batch_args):
+  def local_fn(local_table, *local_batch_args):
+    full_table = local_table
+    for dim, axis in enumerate(gather_axes):
+      if axis is not None:
+        full_table = jax.lax.all_gather(full_table, axis, axis=dim, tiled=True)
     if autocast_scope is not None:
       full_table = autocast_scope.maybe_cast(full_table)
     return fn(full_table, *local_batch_args)
 
-  # The transpose of the tile sums the copies' gradients across devices.
+  # The transpose sums the table gradient across devices: over the copies of a
+  # replicated table, or as a reduce-scatter back to the shards.
   return jax.shard_map(
       local_fn,
       mesh=mesh,

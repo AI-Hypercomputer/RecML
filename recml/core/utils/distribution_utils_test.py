@@ -37,14 +37,14 @@ class _StubDistribution:
   attributes `distribution_utils` reads are stubbed here instead.
   """
 
-  def __init__(self, device_mesh, batch_dim_name):
+  def __init__(self, device_mesh, batch_dim_name, variable_axes=None):
     self.device_mesh = device_mesh
     self.batch_dim_name = batch_dim_name
+    self._variable_axes = variable_axes
 
   def get_variable_layout(self, variable):
-    return keras.distribution.TensorLayout(
-        (None,) * len(variable.shape), self.device_mesh
-    )
+    axes = self._variable_axes or (None,) * len(variable.shape)
+    return keras.distribution.TensorLayout(axes, self.device_mesh)
 
 
 def _abstract_mesh(
@@ -157,8 +157,6 @@ class DistributionUtilsTest(parameterized.TestCase):
     )
 
 
-# TODO(jinchi): Add sharded-table (FSDP) tests once fused table gradients
-# support FSDP.
 class FusedTableGradTest(parameterized.TestCase):
 
   def setUp(self):
@@ -402,6 +400,174 @@ class FusedTableGradTest(parameterized.TestCase):
     table_grad = jax.jit(jax.grad(loss_fn))(table.value, inputs)
     self.assertEqual(seen_dtypes, [jnp.bfloat16])
     self.assertEqual(table_grad.dtype, jnp.float32)
+
+  def test_is_sharded_without_distribution(self):
+    table = keras.Variable(np.ones((4, 2), dtype=np.float32), name='table')
+    self.assertFalse(distribution_utils.is_sharded(table))
+
+  def _assert_matches_global_view(self, table_axes):
+    """Compares a lookup plus a tied projection with plain global-view code."""
+    vocab, dim, batch, tokens = 16, 8, _NUM_DEVICES, 3
+    rng = np.random.default_rng(0)
+    table = keras.Variable(
+        rng.normal(size=(vocab, dim)).astype(np.float32), name='table'
+    )
+    self.assertEqual(distribution_utils.is_sharded(table), any(table_axes))
+    ids = rng.integers(0, vocab, size=(batch, tokens), dtype=np.int32)
+    h = rng.normal(size=(batch, dim)).astype(np.float32)
+    out_weights = rng.normal(size=(batch, dim + vocab)).astype(np.float32)
+
+    def fn(full_table, ids, h):
+      pooled = jnp.take(full_table, ids, axis=0).sum(axis=1)
+      logits = h @ full_table.T
+      return jnp.concatenate([pooled, logits], axis=-1)
+
+    def loss_fn(table_value, h, fuse_grads):
+      with keras.StatelessScope(state_mapping=[(table, table_value)]):
+        if fuse_grads:
+          out = distribution_utils.fused_table_grad_call(fn, table, ids, h)
+        else:
+          out = fn(keras.ops.convert_to_tensor(table), ids, h)
+      return jnp.sum(out * out_weights)
+
+    grad_fn = jax.jit(
+        jax.value_and_grad(loss_fn, argnums=(0, 1)), static_argnums=2
+    )
+    expected_loss, expected_grads = grad_fn(table.value, h, False)
+    loss, grads = grad_fn(table.value, h, True)
+
+    np.testing.assert_allclose(loss, expected_loss, rtol=1e-5)
+    for grad, expected_grad in zip(grads, expected_grads, strict=True):
+      np.testing.assert_allclose(grad, expected_grad, rtol=1e-5, atol=1e-5)
+
+  @parameterized.named_parameters(
+      ('vocab_over_batch_axis', ('batch', None)),
+      ('vocab_over_model_axis', ('model', None)),
+      ('embedding_over_model_axis', (None, 'model')),
+  )
+  def test_fused_table_grad_call_with_sharded_table(self, table_axes):
+    device_mesh = keras.distribution.DeviceMesh(
+        (_NUM_DEVICES // 2, 2), ('batch', 'model'), _DEVICES
+    )
+    layout_map = keras.distribution.LayoutMap(device_mesh)
+    layout_map['table'] = table_axes
+    keras.distribution.set_distribution(
+        keras.distribution.ModelParallel(
+            layout_map=layout_map, batch_dim_name='batch'
+        )
+    )
+    self._assert_matches_global_view(table_axes)
+
+  @parameterized.named_parameters(
+      ('vocab_sharded', ('fsdp', None)),
+      ('replicated', (None, None)),
+  )
+  def test_fused_table_grad_call_on_hybrid_fsdp_mesh(self, table_axes):
+    """The batch is sharded over both mesh axes, as in hybrid FSDP."""
+    device_mesh = keras.distribution.DeviceMesh(
+        (2, _NUM_DEVICES // 2), ('replica', 'fsdp'), _DEVICES
+    )
+    keras.distribution.set_distribution(
+        _StubDistribution(
+            device_mesh, ('replica', 'fsdp'), variable_axes=table_axes
+        )
+    )
+    self._assert_matches_global_view(table_axes)
+
+  def test_fused_table_grad_call_eager_with_sharded_table(self):
+    device_mesh = keras.distribution.DeviceMesh(
+        (_NUM_DEVICES // 2, 2), ('batch', 'model'), _DEVICES
+    )
+    layout_map = keras.distribution.LayoutMap(device_mesh)
+    layout_map['table'] = ('batch', None)
+    keras.distribution.set_distribution(
+        keras.distribution.ModelParallel(
+            layout_map=layout_map, batch_dim_name='batch'
+        )
+    )
+    vocab, dim = 16, 8
+    rng = np.random.default_rng(1)
+    table = keras.Variable(
+        rng.normal(size=(vocab, dim)).astype(np.float32), name='table'
+    )
+    inputs = jax.device_put(
+        rng.normal(size=(_NUM_DEVICES, dim)).astype(np.float32),
+        jax.sharding.NamedSharding(device_mesh.backend_mesh, jax.P('batch')),
+    )
+
+    logits = distribution_utils.fused_table_grad_call(
+        lambda full_table, local_inputs: local_inputs @ full_table.T,
+        table,
+        inputs,
+    )
+
+    np.testing.assert_allclose(
+        logits,
+        np.asarray(inputs) @ np.asarray(table.value).T,
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+  def test_fused_table_grad_call_moves_sharded_table_in_variable_dtype(self):
+    """Under bf16 autocast, the table is gathered and reduced in fp32."""
+    device_mesh = keras.distribution.DeviceMesh(
+        (_NUM_DEVICES // 2, 2), ('batch', 'model'), _DEVICES
+    )
+    layout_map = keras.distribution.LayoutMap(device_mesh)
+    layout_map['table'] = ('batch', None)
+    keras.distribution.set_distribution(
+        keras.distribution.ModelParallel(
+            layout_map=layout_map, batch_dim_name='batch'
+        )
+    )
+    vocab, dim = 16, 8
+    rng = np.random.default_rng(0)
+    table = keras.Variable(
+        rng.normal(size=(vocab, dim)).astype(np.float32), name='table'
+    )
+    h = rng.normal(size=(_NUM_DEVICES, dim)).astype(np.float32)
+    seen_dtypes = set()
+
+    class _MixedPrecisionLayer(keras.Layer):
+
+      def call(self, batch_inputs):
+        def proj(full_table, local_inputs):
+          seen_dtypes.add(str(full_table.dtype))
+          return local_inputs.astype(full_table.dtype) @ full_table.T
+
+        return distribution_utils.fused_table_grad_call(
+            proj, table, batch_inputs
+        )
+
+    layer = _MixedPrecisionLayer(dtype='mixed_bfloat16')
+
+    def loss_fn(table_value, batch_inputs):
+      with keras.StatelessScope(state_mapping=[(table, table_value)]):
+        logits = layer(batch_inputs)
+      return jnp.sum(logits.astype(jnp.float32))
+
+    # Differentiate both inputs so CPU Shardy lowers without GlobalToLocalShape.
+    grad_fn = jax.jit(jax.grad(loss_fn, argnums=(0, 1)))
+    table_grad, _ = grad_fn(table.value, h)
+
+    self.assertEqual(seen_dtypes, {'bfloat16'})
+    self.assertEqual(table_grad.dtype, jnp.float32)
+    hlo_lines = grad_fn.lower(table.value, h).as_text().splitlines()
+    collective_signatures = []
+    for start, line in enumerate(hlo_lines):
+      if 'stablehlo.all_gather' in line or 'stablehlo.reduce_scatter' in line:
+        # The operand and result types end the op, on this or a later line.
+        collective_signatures.append(
+            next(
+                candidate
+                for candidate in hlo_lines[start:]
+                if ') -> tensor<' in candidate
+            )
+        )
+    self.assertNotEmpty(collective_signatures)
+    for signature in collective_signatures:
+      self.assertIn('xf32>', signature)
+      self.assertNotIn('bf16', signature)
 
 
 if __name__ == '__main__':
