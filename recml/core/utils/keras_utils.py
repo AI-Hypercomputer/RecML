@@ -312,6 +312,7 @@ class KerasOrbaxCheckpointManagerV2(ocp.CheckpointManager):
       var.value.delete()
       var._value = None  # pylint: disable=protected-access
 
+    _log_v2_deprecation_warning(str(self.directory))
     logging.info("Restoring checkpoint for epoch %s...", epoch)
 
     restored_items = self.restore(
@@ -1268,6 +1269,40 @@ def _restore_state_pytree(
     checkpointer.close()
 
 
+def _log_v2_deprecation_warning(checkpoint_path: str) -> None:
+  """Logs a deprecation warning when loading a legacy Orbax V2 checkpoint."""
+  logging.warning(
+      "Loading legacy flat-list Orbax V2 checkpoint at %s. Orbax V2"
+      " checkpoints are deprecated; please migrate to Orbax V3"
+      " (KerasOrbaxCheckpointManagerV3).",
+      checkpoint_path,
+  )
+
+
+def _restore_v2_weights(
+    checkpoint_path: str,
+    variables: Mapping[str, Any],
+    abstract_state: Mapping[str, Any],
+) -> None:
+  """Deletes device buffers and restores V2 weights into variables in place."""
+  _log_v2_deprecation_warning(checkpoint_path)
+  for var in jax.tree.flatten(variables)[0]:
+    var.value.delete()
+    var._value = None  # pylint: disable=protected-access
+
+  restored_state = _restore_state_pytree(
+      checkpoint_path,
+      abstract_state,
+  )
+  keras.tree.assert_same_structure(variables, restored_state)
+  for var, restored_var in zip(
+      jax.tree.flatten(variables)[0],
+      jax.tree.flatten(restored_state)[0],
+      strict=True,
+  ):
+    var._value = restored_var  # pylint: disable=protected-access
+
+
 def restore_keras_checkpoint(
     checkpoint_dir: str,
     *,
@@ -1438,27 +1473,16 @@ def restore_keras_checkpoint(
         var = variables[key][path]
         var.value.delete()
         var._value = None  # pylint: disable=protected-access
-  else:
-    for var in jax.tree.flatten(variables)[0]:
-      var.value.delete()
-      var._value = None  # pylint: disable=protected-access
-
-  restored_state = _restore_state_pytree(
-      checkpoint_path,
-      abstract_state,
-      state_transforms=state_transforms,
-  )
-
-  if is_v3:
+    restored_state = _restore_state_pytree(
+        checkpoint_path,
+        abstract_state,
+        state_transforms=state_transforms,
+    )
     _assign_v3_restored_values(
         variables, restored_state, restore_optimizer_vars
     )
   else:
-    keras.tree.assert_same_structure(variables, restored_state)
-    for var, restored_var in zip(
-        jax.tree.flatten(variables)[0], jax.tree.flatten(restored_state)[0]
-    ):
-      var._value = restored_var  # pylint: disable=protected-access
+    _restore_v2_weights(checkpoint_path, variables, abstract_state)
 
   sparsecore_checkpoint_utils.finish_sparsecore_restore(sparsecore_restores)
 

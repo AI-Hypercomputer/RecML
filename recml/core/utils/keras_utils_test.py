@@ -2247,6 +2247,80 @@ class KerasOrbaxCheckpointUtilsTest(absltest.TestCase):
         resolved_path.endswith(os.path.join("checkpoints", "v3", "3"))
     )
 
+  def test_restore_v2_checkpoint_logs_deprecation_warning(self):
+    root_dir = self.create_tempdir().full_path
+    v2_dir = os.path.join(root_dir, "v2_checkpoints")
+    v3_dir = os.path.join(root_dir, "v3_checkpoints")
+    model = keras.Sequential(
+        [keras.layers.Dense(1, name="dense")], name="model"
+    )
+    model.compile(optimizer="sgd")
+    model.build((1, 1))
+    model.optimizer.build(model.trainable_variables)
+
+    v2_mgr = keras_utils.KerasOrbaxCheckpointManagerV2(
+        checkpoint_dir=v2_dir, max_to_keep=1, save_interval_epochs=1
+    )
+    v2_mgr.save_model_variables(model, epoch=1)
+    v2_mgr.wait_until_finished()
+
+    v3_mgr = keras_utils.KerasOrbaxCheckpointManagerV3(
+        checkpoint_dir=v3_dir, max_to_keep=1, save_interval_epochs=1
+    )
+    v3_mgr.save_model_variables(model, epoch=1)
+    v3_mgr.wait_until_finished()
+    v3_mgr.close()
+
+    # Pure format detection must not emit deprecation warnings.
+    with self.assertNoLogs(logger="absl", level="WARNING"):
+      version = keras_utils.detect_checkpoint_version(os.path.join(v2_dir, "1"))
+    self.assertEqual(version, keras_utils.CheckpointVersion.V2)
+
+    # Restoring V2 via restore_keras_checkpoint emits a generic RecML warning
+    # and frees existing variable buffers before loading.
+    old_kernel_value = model.layers[0].kernel.value
+    with self.assertLogs(logger="absl", level="WARNING") as v2_log:
+      keras_utils.restore_keras_checkpoint(v2_dir, model=model)
+    self.assertTrue(old_kernel_value.is_deleted())
+    self.assertRegex(
+        "\n".join(v2_log.output), r"Orbax V2.*deprecated.*Orbax V3"
+    )
+
+    # Restoring V2 via KerasOrbaxCheckpointManagerV2 also emits the warning.
+    with self.assertLogs(logger="absl", level="WARNING") as mgr_log:
+      v2_mgr.restore_model_variables(model, epoch=1)
+    v2_mgr.close()
+    self.assertRegex(
+        "\n".join(mgr_log.output), r"Orbax V2.*deprecated.*Orbax V3"
+    )
+
+    # Restoring V3 does not emit a V2 deprecation warning.
+    with self.assertLogs(logger="absl", level="INFO") as v3_log:
+      keras_utils.restore_keras_checkpoint(v3_dir, model=model)
+    self.assertNotRegex("\n".join(v3_log.output), r"Orbax V2|deprecated")
+
+  def test_restore_v2_weights_raises_on_structure_mismatch(self):
+    model = keras.Sequential(
+        [keras.layers.Dense(1, name="dense")], name="model"
+    )
+    model.build((1, 1))
+    variables = {"trainable_variables": list(model.trainable_variables)}
+    # Same total leaf count (2) as `variables`, but mismatched tree structure.
+    mismatched_state = {
+        "trainable_variables": [jnp.zeros((1, 1))],
+        "extra": [jnp.zeros((1,))],
+    }
+    with mock.patch.object(
+        keras_utils,
+        "_restore_state_pytree",
+        autospec=True,
+        return_value=mismatched_state,
+    ):
+      with self.assertRaises(ValueError):
+        keras_utils._restore_v2_weights(
+            "/unused/v2/ckpt", variables, abstract_state={}
+        )
+
   def test_restore_v3_checkpoint_missing_shared_variable_map_fails(self):
     manager = keras_utils.KerasOrbaxCheckpointManagerV3(
         checkpoint_dir=self.checkpoint_dir,
