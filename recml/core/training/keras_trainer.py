@@ -648,8 +648,14 @@ class KerasTrainer(core.Trainer[KerasTask]):
             keras_utils.CheckpointVersion.V2,
             keras_utils.CheckpointVersion.V3,
         ):
+          # Like `restore_keras_model` for V1, sets `model._initial_epoch` to
+          # `epoch + 1` for the eval callbacks that depend on the evaluated
+          # checkpoint epoch.
           keras_utils.restore_keras_checkpoint(
-              self._checkpoint_dir, model=model, epoch=self._epoch
+              self._checkpoint_dir,
+              model=model,
+              epoch=self._epoch,
+              restore_model_epoch=True,
           )
         else:
           raise ValueError(

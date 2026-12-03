@@ -73,6 +73,17 @@ class _MarkerCallback(keras_utils.MetricsCallback):
     self._record(logs, "custom/marker", 7.0)
 
 
+class _InitialEpochCallback(keras.callbacks.Callback):
+  """Records `model._initial_epoch` at the beginning of each evaluation."""
+
+  def __init__(self):
+    super().__init__()
+    self.initial_epochs = []
+
+  def on_test_begin(self, logs=None):
+    self.initial_epochs.append(self.model._initial_epoch)  # pylint: disable=protected-access
+
+
 class _PyFuncKerasTask(_KerasTask):
   """Task using an infinite `tf.data` pipeline with `tf.numpy_function`."""
 
@@ -241,6 +252,36 @@ class KerasTrainerTest(parameterized.TestCase):
     keras.backend.clear_session()
 
     self._run_eval_with_callbacks(model_dir, core.Trainer.Mode.CONTINUOUS_EVAL)
+
+  @parameterized.named_parameters(
+      {"testcase_name": "v1", "checkpoint_version": "v1"},
+      {"testcase_name": "v2", "checkpoint_version": "v2"},
+      {"testcase_name": "v3", "checkpoint_version": "v3"},
+  )
+  def test_continuous_eval_restores_model_epoch(self, checkpoint_version: str):
+    if keras.backend.backend() != "jax":
+      self.skipTest("Continuous eval is only supported on the Jax backend.")
+    initial_epoch_callback = _InitialEpochCallback()
+    trainer = keras_trainer.KerasTrainer(
+        distribution=keras.distribution.DataParallel(),
+        train_steps=4,
+        steps_per_eval=1,
+        steps_per_loop=2,
+        model_dir=self.create_tempdir().full_path,
+        continuous_eval_timeout=1,
+        checkpoint_version=checkpoint_version,
+        eval_callbacks=[initial_epoch_callback],
+    )
+    experiment = core.Experiment(_KerasTask(), trainer)
+    # Produces the checkpoints of epochs 0, 1 and 2.
+    core.run_experiment(experiment, core.Trainer.Mode.TRAIN)
+    keras.backend.clear_session()
+
+    # Evaluates the latest checkpoint (epoch 2). The eval callbacks see
+    # `model._initial_epoch` set to the evaluated epoch + 1.
+    core.run_experiment(experiment, core.Trainer.Mode.CONTINUOUS_EVAL)
+
+    self.assertEqual(initial_epoch_callback.initial_epochs, [3])
 
   def test_val_logs_warns_when_metrics_callback_overwrites_key(self):
     trainer = keras_trainer.KerasTrainer(
