@@ -396,7 +396,7 @@ class TFDatasetFactory(types.Factory[tf.data.Dataset]):
     return uris
 
   @functools.cached_property
-  def reader(self) -> type[tf.data.Dataset]:
+  def reader(self) -> Callable[..., tf.data.Dataset]:
     """Gets the file format for the dataset."""
     tfds_metadata = self.tfds_metadata
     if tfds_metadata is not None:
