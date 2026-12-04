@@ -14,15 +14,649 @@
 """Tests for confusion metrics."""
 
 from collections.abc import Sequence
+from typing import Any
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
+import jax.numpy as jnp
 import numpy as np
 from recml.core.metrics import confusion_metrics
 
 
 class ConfusionMetricsTest(parameterized.TestCase):
+
+  def test_estimate_confusion_matrix_batched(self) -> None:
+    predictions = np.array(
+        [
+            [0.9, 0.2, 0.8, 0.1],
+            [0.2, 0.9, 0.7, 0.6],
+            [0.1, 0.2, 0.4, 0.3],
+            [0.0, 1.0, 0.7, 0.3],
+        ],
+        dtype=np.float32,
+    )
+    labels = np.array(
+        [
+            [0, 1, 1, 0],
+            [1, 0, 0, 0],
+            [0, 0, 0, 0],
+            [1, 1, 1, 1],
+        ],
+        dtype=np.float32,
+    )
+    weights_batch = np.array(
+        [
+            [1.0, 1.0, 1.0, 1.0],
+            [1.0, 1.5, 0.0, -1.0],
+        ],
+        dtype=np.float32,
+    )
+
+    thresholds = [0.15, 0.5, 0.85, 0.95, 1.0]
+
+    tp_b, tn_b, fp_b, fn_b = (
+        confusion_metrics.estimate_confusion_matrix_batched(
+            predictions,
+            labels,
+            weights_batch,
+            thresholds,
+            threshold_batch_size=2,
+        )
+    )
+
+    # Hand-computed literal arrays for weights_batch[0] (all ones)
+    expected_tp_0 = np.array([6.0, 3.0, 1.0, 1.0, 0.0])
+    expected_tn_0 = np.array([2.0, 5.0, 7.0, 9.0, 9.0])
+    expected_fp_0 = np.array([7.0, 4.0, 2.0, 0.0, 0.0])
+    expected_fn_0 = np.array([1.0, 4.0, 6.0, 6.0, 7.0])
+
+    np.testing.assert_allclose(tp_b[0], expected_tp_0, rtol=1e-5)
+    np.testing.assert_allclose(tn_b[0], expected_tn_0, rtol=1e-5)
+    np.testing.assert_allclose(fp_b[0], expected_fp_0, rtol=1e-5)
+    np.testing.assert_allclose(fn_b[0], expected_fn_0, rtol=1e-5)
+
+    # Compare with estimate_confusion_matrix called with full-rank weights
+    w_0_exp = np.broadcast_to(weights_batch[0][:, None], predictions.shape)
+    tp_0_ind, tn_0_ind, fp_0_ind, fn_0_ind = (
+        confusion_metrics.estimate_confusion_matrix(
+            predictions, labels, w_0_exp, thresholds
+        )
+    )
+    np.testing.assert_allclose(tp_b[0], tp_0_ind, rtol=1e-5)
+    np.testing.assert_allclose(tn_b[0], tn_0_ind, rtol=1e-5)
+    np.testing.assert_allclose(fp_b[0], fp_0_ind, rtol=1e-5)
+    np.testing.assert_allclose(fn_b[0], fn_0_ind, rtol=1e-5)
+
+    w_1_exp = np.broadcast_to(weights_batch[1][:, None], predictions.shape)
+    tp_1_ind, tn_1_ind, fp_1_ind, fn_1_ind = (
+        confusion_metrics.estimate_confusion_matrix(
+            predictions, labels, w_1_exp, thresholds
+        )
+    )
+    np.testing.assert_allclose(tp_b[1], tp_1_ind, rtol=1e-5)
+    np.testing.assert_allclose(tn_b[1], tn_1_ind, rtol=1e-5)
+    np.testing.assert_allclose(fp_b[1], fp_1_ind, rtol=1e-5)
+    np.testing.assert_allclose(fn_b[1], fn_1_ind, rtol=1e-5)
+
+  def test_estimate_confusion_matrix_batched_auto_chunking(self) -> None:
+    predictions = np.zeros((80_000, 1), dtype=np.float32)
+    predictions[0, 0] = 0.9
+    predictions[1, 0] = 0.2
+    labels = np.zeros((80_000, 1), dtype=np.float32)
+    labels[0, 0] = 1.0
+    labels[2, 0] = 1.0
+    weights_batch = np.ones((2, 80_000), dtype=np.float32)
+    weights_batch[1, 1] = 2.5
+    thresholds = np.linspace(0.0, 1.0, 200).tolist()
+    tp_b, tn_b, fp_b, fn_b = (
+        confusion_metrics.estimate_confusion_matrix_batched(
+            predictions,
+            labels,
+            weights_batch,
+            thresholds,
+            threshold_batch_size=None,
+        )
+    )
+    w_0_exp = np.broadcast_to(weights_batch[0][:, None], predictions.shape)
+    tp_0_ind, tn_0_ind, fp_0_ind, fn_0_ind = (
+        confusion_metrics.estimate_confusion_matrix(
+            predictions, labels, w_0_exp, thresholds
+        )
+    )
+    np.testing.assert_allclose(tp_b[0], tp_0_ind, rtol=1e-5)
+    np.testing.assert_allclose(tn_b[0], tn_0_ind, rtol=1e-5)
+    np.testing.assert_allclose(fp_b[0], fp_0_ind, rtol=1e-5)
+    np.testing.assert_allclose(fn_b[0], fn_0_ind, rtol=1e-5)
+
+    w_1_exp = np.broadcast_to(weights_batch[1][:, None], predictions.shape)
+    tp_1_ind, tn_1_ind, fp_1_ind, fn_1_ind = (
+        confusion_metrics.estimate_confusion_matrix(
+            predictions, labels, w_1_exp, thresholds
+        )
+    )
+    np.testing.assert_allclose(tp_b[1], tp_1_ind, rtol=1e-5)
+    np.testing.assert_allclose(tn_b[1], tn_1_ind, rtol=1e-5)
+    np.testing.assert_allclose(fp_b[1], fp_1_ind, rtol=1e-5)
+    np.testing.assert_allclose(fn_b[1], fn_1_ind, rtol=1e-5)
+
+    np.testing.assert_allclose(tp_b[1, 0], 1.0, rtol=1e-5)
+    np.testing.assert_allclose(tn_b[1, 0], 79997.0, rtol=1e-5)
+    np.testing.assert_allclose(fp_b[1, 0], 2.5, rtol=1e-5)
+    np.testing.assert_allclose(fn_b[1, 0], 1.0, rtol=1e-5)
+
+    np.testing.assert_allclose(tp_b[1, 100], 1.0, rtol=1e-5)
+    np.testing.assert_allclose(tn_b[1, 100], 79999.5, rtol=1e-5)
+    np.testing.assert_allclose(fp_b[1, 100], 0.0, rtol=1e-5)
+    np.testing.assert_allclose(fn_b[1, 100], 1.0, rtol=1e-5)
+
+  def test_estimate_confusion_matrix_batched_auto_chunking_jaxpr(self) -> None:
+    thresholds = tuple(np.linspace(0.0, 1.0, 200).tolist())
+
+    def _trace(num_samples: int, t_tuple: tuple[float, ...]):
+      def _fn(
+          pred: jax.Array, lbl: jax.Array, weight: jax.Array
+      ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        return confusion_metrics.estimate_confusion_matrix_batched(
+            pred, lbl, weight, t_tuple, threshold_batch_size=None
+        )
+
+      jaxpr = jax.make_jaxpr(_fn)(
+          jax.ShapeDtypeStruct((num_samples, 1), jnp.float32),
+          jax.ShapeDtypeStruct((num_samples, 1), jnp.float32),
+          jax.ShapeDtypeStruct((2, num_samples), jnp.float32),
+      )
+      return {eqn.primitive.name for eqn in jaxpr.eqns}, jaxpr.eqns
+
+    prims_ge, eqns_ge = _trace(80_000, thresholds)
+    self.assertIn('scan', prims_ge)
+
+    prims_lt, _ = _trace(79_999, thresholds)
+    self.assertNotIn('scan', prims_lt)
+
+    prims_t10, _ = _trace(2_000_000, thresholds[:10])
+    self.assertNotIn('scan', prims_t10)
+
+    dot_eqns = [eqn for eqn in eqns_ge if eqn.primitive.name == 'dot_general']
+    self.assertNotEmpty(dot_eqns)
+    for eqn in dot_eqns:
+      self.assertEqual(
+          eqn.params.get('precision'),
+          (jax.lax.Precision.HIGHEST, jax.lax.Precision.HIGHEST),
+      )
+
+  def test_estimate_confusion_matrix_batched_jit(self) -> None:
+    predictions = np.array([[0.9, 0.2], [0.2, 0.9]], dtype=np.float32)
+    labels = np.array([[0, 1], [1, 0]], dtype=np.float32)
+    weights_batch = np.array([[1.0, 1.0]], dtype=np.float32)
+    thresholds = (0.5,)
+
+    @jax.jit
+    def _jit_dense(
+        pred: jax.Array, label: jax.Array, weight: jax.Array
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+      return confusion_metrics.estimate_confusion_matrix_batched(
+          pred, label, weight, thresholds
+      )
+
+    tp_d, tn_d, fp_d, fn_d = _jit_dense(predictions, labels, weights_batch)
+
+    np.testing.assert_allclose(tp_d, np.array([[0.0]]), rtol=1e-5)
+    np.testing.assert_allclose(tn_d, np.array([[0.0]]), rtol=1e-5)
+    np.testing.assert_allclose(fp_d, np.array([[2.0]]), rtol=1e-5)
+    np.testing.assert_allclose(fn_d, np.array([[2.0]]), rtol=1e-5)
+
+    tp_e, tn_e, fp_e, fn_e = (
+        confusion_metrics.estimate_confusion_matrix_batched(
+            predictions, labels, weights_batch, thresholds
+        )
+    )
+    np.testing.assert_allclose(tp_d, tp_e, rtol=1e-5)
+    np.testing.assert_allclose(tn_d, tn_e, rtol=1e-5)
+    np.testing.assert_allclose(fp_d, fp_e, rtol=1e-5)
+    np.testing.assert_allclose(fn_d, fn_e, rtol=1e-5)
+
+  def test_estimate_confusion_matrix_batched_jit_3d_chunked(self) -> None:
+    # 3D [B, M, V] + [K, B, M] chunked under JIT with n_full=2 and rem=1 tail.
+    rng = np.random.default_rng(0)
+    preds_3d = rng.random((2, 3, 4), dtype=np.float32)
+    labels_3d = rng.integers(0, 2, size=(2, 3, 4)).astype(np.float32)
+    weights_3d = np.array(
+        [
+            [[1.0, 0.5, 2.0], [0.0, 1.5, 1.0]],
+            [[0.25, 1.0, 0.0], [2.0, 0.5, 1.25]],
+        ],
+        dtype=np.float32,
+    )
+    thresholds_5 = (0.1, 0.3, 0.5, 0.7, 0.9)
+
+    @jax.jit
+    def _jit_chunked(
+        pred: jax.Array, label: jax.Array, weight: jax.Array
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+      return confusion_metrics.estimate_confusion_matrix_batched(
+          pred, label, weight, thresholds_5, threshold_batch_size=2
+      )
+
+    tp_c, tn_c, fp_c, fn_c = _jit_chunked(preds_3d, labels_3d, weights_3d)
+    for weight_slice, tp_s, tn_s, fp_s, fn_s in zip(
+        weights_3d, tp_c, tn_c, fp_c, fn_c, strict=True
+    ):
+      w_exp = np.broadcast_to(weight_slice[:, :, None], preds_3d.shape)
+      tp_ref, tn_ref, fp_ref, fn_ref = (
+          confusion_metrics.estimate_confusion_matrix(
+              preds_3d, labels_3d, w_exp, thresholds_5
+          )
+      )
+      np.testing.assert_allclose(tp_s, tp_ref, rtol=1e-5)
+      np.testing.assert_allclose(tn_s, tn_ref, rtol=1e-5)
+      np.testing.assert_allclose(fp_s, fp_ref, rtol=1e-5)
+      np.testing.assert_allclose(fn_s, fn_ref, rtol=1e-5)
+
+  def test_estimate_confusion_matrix_batched_unroll_capped_at_10(self) -> None:
+    rng = np.random.default_rng(1)
+    predictions = rng.random((4, 6), dtype=np.float32)
+    labels = rng.integers(0, 2, size=(4, 6)).astype(np.float32)
+    weights_batch = np.array(
+        [[1.0, 0.5, 2.0, 1.5], [0.0, 1.0, 0.25, 3.0]], dtype=np.float32
+    )
+    thresholds_30 = tuple(np.linspace(0.0, 1.0, 30).tolist())
+
+    tp_b, tn_b, fp_b, fn_b = (
+        confusion_metrics.estimate_confusion_matrix_batched(
+            predictions,
+            labels,
+            weights_batch,
+            thresholds_30,
+            threshold_batch_size=12,
+        )
+    )
+    for weight_slice, tp_s, tn_s, fp_s, fn_s in zip(
+        weights_batch, tp_b, tn_b, fp_b, fn_b, strict=True
+    ):
+      w_exp = np.broadcast_to(weight_slice[:, None], predictions.shape)
+      tp_ref, tn_ref, fp_ref, fn_ref = (
+          confusion_metrics.estimate_confusion_matrix(
+              predictions, labels, w_exp, thresholds_30
+          )
+      )
+      np.testing.assert_allclose(tp_s, tp_ref, rtol=1e-5)
+      np.testing.assert_allclose(tn_s, tn_ref, rtol=1e-5)
+      np.testing.assert_allclose(fp_s, fp_ref, rtol=1e-5)
+      np.testing.assert_allclose(fn_s, fn_ref, rtol=1e-5)
+
+    def _fn(
+        pred: jax.Array, lbl: jax.Array, weight: jax.Array
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+      return confusion_metrics.estimate_confusion_matrix_batched(
+          pred, lbl, weight, thresholds_30, threshold_batch_size=12
+      )
+
+    jaxpr = jax.make_jaxpr(_fn)(
+        jax.ShapeDtypeStruct((4, 6), jnp.float32),
+        jax.ShapeDtypeStruct((4, 6), jnp.float32),
+        jax.ShapeDtypeStruct((2, 4), jnp.float32),
+    )
+    scan_eqns = [eqn for eqn in jaxpr.eqns if eqn.primitive.name == 'scan']
+    self.assertNotEmpty(scan_eqns)
+    for eqn in scan_eqns:
+      self.assertEqual(eqn.params['unroll'], 10)
+
+  def test_estimate_confusion_matrix_batched_empty_samples(self) -> None:
+    predictions = np.zeros((0, 4), dtype=np.float32)
+    labels = np.zeros((0, 4), dtype=np.float32)
+    weights_batch = np.zeros((2, 0), dtype=np.float32)
+    thresholds = (0.2, 0.5, 0.8)
+
+    def _fn(
+        pred: jax.Array, lbl: jax.Array, weight: jax.Array
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+      return confusion_metrics.estimate_confusion_matrix_batched(
+          pred, lbl, weight, thresholds, threshold_batch_size=2
+      )
+
+    eager_out = _fn(predictions, labels, weights_batch)
+    jit_out = jax.jit(_fn)(predictions, labels, weights_batch)
+    jaxpr = jax.make_jaxpr(_fn)(
+        jax.ShapeDtypeStruct((0, 4), jnp.float32),
+        jax.ShapeDtypeStruct((0, 4), jnp.float32),
+        jax.ShapeDtypeStruct((2, 0), jnp.float32),
+    )
+    self.assertNotIn('scan', {eqn.primitive.name for eqn in jaxpr.eqns})
+
+    for outputs in (eager_out, jit_out):
+      for arr in outputs:
+        self.assertEqual(arr.shape, (2, 3))
+        self.assertEqual(arr.dtype, np.float32)
+        np.testing.assert_array_equal(arr, np.zeros((2, 3), dtype=np.float32))
+
+  def test_estimate_confusion_matrix_batched_empty_classes(self) -> None:
+    predictions = np.zeros((2, 0), dtype=np.float32)
+    labels = np.zeros((2, 0), dtype=np.float32)
+    weights_batch = np.ones((2, 2), dtype=np.float32)
+    thresholds = (0.2, 0.5, 0.8)
+
+    outputs = confusion_metrics.estimate_confusion_matrix_batched(
+        predictions, labels, weights_batch, thresholds, threshold_batch_size=2
+    )
+    for arr in outputs:
+      self.assertEqual(arr.shape, (2, 3))
+      self.assertEqual(arr.dtype, np.float32)
+      np.testing.assert_array_equal(arr, np.zeros((2, 3), dtype=np.float32))
+
+  def test_estimate_confusion_matrix_large_class_count_no_overflow(
+      self,
+  ) -> None:
+    # 512 * 16 * 262_144 = 2^31; verifies no int32 OverflowError on scalar cast.
+    shape_2p31 = (512, 16, 262_144)
+
+    def _fn_single(
+        pred: jax.Array, lbl: jax.Array
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+      return confusion_metrics.estimate_confusion_matrix(
+          pred, lbl, weights=None, thresholds=(0.2, 0.5, 0.8)
+      )
+
+    jaxpr = jax.make_jaxpr(_fn_single)(
+        jax.ShapeDtypeStruct(shape_2p31, jnp.float32),
+        jax.ShapeDtypeStruct(shape_2p31, jnp.float32),
+    )
+    for out_aval in jaxpr.out_avals:
+      self.assertEqual(out_aval.shape, (3,))
+      self.assertEqual(out_aval.dtype, jnp.float32)
+
+    def _trace_batched(num_classes: int):
+      def _fn(
+          pred: jax.Array, lbl: jax.Array, weight: jax.Array
+      ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        return confusion_metrics.estimate_confusion_matrix_batched(
+            pred, lbl, weight, (0.2, 0.5, 0.8)
+        )
+
+      return jax.make_jaxpr(_fn)(
+          jax.ShapeDtypeStruct((1, num_classes), jnp.float32),
+          jax.ShapeDtypeStruct((1, num_classes), jnp.float32),
+          jax.ShapeDtypeStruct((1, 1), jnp.float32),
+      )
+
+    # Below 2_000_000_000: int32 reductions, no max clamp.
+    jaxpr_lt = _trace_batched(1_999_999_999)
+    prims_lt = {eqn.primitive.name for eqn in jaxpr_lt.eqns}
+    self.assertNotIn('max', prims_lt)
+    reduce_lt = [
+        eqn for eqn in jaxpr_lt.eqns if eqn.primitive.name == 'reduce_sum'
+    ]
+    self.assertNotEmpty(reduce_lt)
+    for eqn in reduce_lt:
+      self.assertEqual(eqn.outvars[0].aval.dtype, jnp.int32)
+
+    # At 2_000_000_000: float32 reductions + max clamp to keep tn_t >= 0.0.
+    jaxpr_ge = _trace_batched(2_000_000_000)
+    prims_ge = {eqn.primitive.name for eqn in jaxpr_ge.eqns}
+    self.assertIn('max', prims_ge)
+    reduce_ge = [
+        eqn for eqn in jaxpr_ge.eqns if eqn.primitive.name == 'reduce_sum'
+    ]
+    self.assertNotEmpty(reduce_ge)
+    for eqn in reduce_ge:
+      self.assertEqual(eqn.outvars[0].aval.dtype, jnp.float32)
+    for out_aval in jaxpr_ge.out_avals:
+      self.assertEqual(out_aval.shape, (1, 3))
+      self.assertEqual(out_aval.dtype, jnp.float32)
+
+  def test_estimate_confusion_matrix_full_rank_bfloat16_exact_float32(
+      self,
+  ) -> None:
+    # 301 ones with bfloat16 weights must accumulate in float32 (exact 301.0,
+    # not 300.0 from bfloat16 rounding above 256).
+    preds_301 = jnp.ones((301,), dtype=jnp.float32)
+    labels_301 = jnp.ones((301,), dtype=jnp.float32)
+    weights_bf16 = jnp.ones((301,), dtype=jnp.bfloat16)
+    tp, tn, fp, fn = confusion_metrics.estimate_confusion_matrix(
+        preds_301, labels_301, weights=weights_bf16, thresholds=(0.5,)
+    )
+    for arr in (tp, tn, fp, fn):
+      self.assertEqual(arr.dtype, jnp.float32)
+    np.testing.assert_array_equal(tp, np.array([301.0], dtype=np.float32))
+    np.testing.assert_array_equal(tn, np.array([0.0], dtype=np.float32))
+    np.testing.assert_array_equal(fp, np.array([0.0], dtype=np.float32))
+    np.testing.assert_array_equal(fn, np.array([0.0], dtype=np.float32))
+
+  def test_estimate_confusion_matrix_lax_cond_dtype_unification(self) -> None:
+    preds = jnp.array([[0.9, 0.2], [0.1, 0.8]], dtype=jnp.float32)
+    labels = jnp.array([[1.0, 0.0], [0.0, 1.0]], dtype=jnp.float32)
+    weights_i32 = jnp.ones((2, 2), dtype=jnp.int32)
+
+    def _branch_none() -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+      return confusion_metrics.estimate_confusion_matrix(
+          preds, labels, weights=None, thresholds=(0.5,)
+      )
+
+    def _branch_int32() -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+      return confusion_metrics.estimate_confusion_matrix(
+          preds, labels, weights=weights_i32, thresholds=(0.5,)
+      )
+
+    for pred_flag in (True, False):
+      tp, tn, fp, fn = jax.lax.cond(pred_flag, _branch_none, _branch_int32)
+      for arr in (tp, tn, fp, fn):
+        self.assertEqual(arr.dtype, jnp.float32)
+      np.testing.assert_array_equal(tp, np.array([2.0], dtype=np.float32))
+      np.testing.assert_array_equal(tn, np.array([2.0], dtype=np.float32))
+      np.testing.assert_array_equal(fp, np.array([0.0], dtype=np.float32))
+      np.testing.assert_array_equal(fn, np.array([0.0], dtype=np.float32))
+
+  def test_estimate_confusion_matrix_0d_scalar_weights_none(self) -> None:
+    tp, tn, fp, fn = confusion_metrics.estimate_confusion_matrix(
+        jnp.array(0.8, dtype=jnp.float32),
+        jnp.array(1.0, dtype=jnp.float32),
+        weights=None,
+        thresholds=(0.5, 0.9),
+    )
+    for arr in (tp, tn, fp, fn):
+      self.assertEqual(arr.dtype, jnp.float32)
+    np.testing.assert_array_equal(tp, np.array([1.0, 0.0], dtype=np.float32))
+    np.testing.assert_array_equal(tn, np.array([0.0, 0.0], dtype=np.float32))
+    np.testing.assert_array_equal(fp, np.array([0.0, 0.0], dtype=np.float32))
+    np.testing.assert_array_equal(fn, np.array([0.0, 1.0], dtype=np.float32))
+
+  @parameterized.named_parameters(
+      dict(testcase_name='2d_thresholds', thresholds=[[0.5]]),
+      dict(testcase_name='0d_thresholds', thresholds=0.5),
+  )
+  def test_estimate_confusion_matrix_invalid_thresholds_raises(
+      self, thresholds: Any
+  ) -> None:
+    preds = jnp.array([[0.9, 0.2], [0.1, 0.8]], dtype=jnp.float32)
+    labels = jnp.array([[1.0, 0.0], [0.0, 1.0]], dtype=jnp.float32)
+    weights = jnp.ones((2, 2), dtype=jnp.float32)
+    with self.assertRaisesRegex(ValueError, 'thresholds must be 1D'):
+      confusion_metrics.estimate_confusion_matrix(
+          preds, labels, weights=weights, thresholds=thresholds
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='label_shape_mismatch',
+          labels=np.zeros((3, 4), dtype=np.float32),
+          weights_batch=np.ones((1, 4), dtype=np.float32),
+          thresholds=[0.0],
+          threshold_batch_size=None,
+          expected_regex='same shape',
+      ),
+      dict(
+          testcase_name='weights_0d',
+          labels=np.zeros((4, 4), dtype=np.float32),
+          weights_batch=np.array(1.0, dtype=np.float32),
+          thresholds=[0.0],
+          threshold_batch_size=None,
+          expected_regex='at least 1 dimension',
+      ),
+      dict(
+          testcase_name='weights_sample_shape_mismatch',
+          labels=np.zeros((4, 4), dtype=np.float32),
+          weights_batch=np.ones((1, 2), dtype=np.float32),
+          thresholds=[0.0],
+          threshold_batch_size=None,
+          expected_regex='sample dimensions do not match',
+      ),
+      dict(
+          testcase_name='weights_rank_too_high',
+          labels=np.zeros((4, 4), dtype=np.float32),
+          weights_batch=np.ones((1, 4, 4), dtype=np.float32),
+          thresholds=[0.0],
+          threshold_batch_size=None,
+          expected_regex='sample dimensions do not match',
+      ),
+      dict(
+          testcase_name='thresholds_2d',
+          labels=np.zeros((4, 4), dtype=np.float32),
+          weights_batch=np.ones((1, 4), dtype=np.float32),
+          thresholds=[[0.5]],
+          threshold_batch_size=None,
+          expected_regex='thresholds must be 1D',
+      ),
+      dict(
+          testcase_name='thresholds_0d',
+          labels=np.zeros((4, 4), dtype=np.float32),
+          weights_batch=np.ones((1, 4), dtype=np.float32),
+          thresholds=0.5,
+          threshold_batch_size=None,
+          expected_regex='thresholds must be 1D',
+      ),
+      dict(
+          testcase_name='batch_size_zero',
+          labels=np.zeros((4, 4), dtype=np.float32),
+          weights_batch=np.ones((1, 4), dtype=np.float32),
+          thresholds=[0.0],
+          threshold_batch_size=0,
+          expected_regex='threshold_batch_size must be a positive integer',
+      ),
+      dict(
+          testcase_name='batch_size_negative',
+          labels=np.zeros((4, 4), dtype=np.float32),
+          weights_batch=np.ones((1, 4), dtype=np.float32),
+          thresholds=[0.0],
+          threshold_batch_size=-1,
+          expected_regex='threshold_batch_size must be a positive integer',
+      ),
+      dict(
+          testcase_name='batch_size_bool',
+          labels=np.zeros((4, 4), dtype=np.float32),
+          weights_batch=np.ones((1, 4), dtype=np.float32),
+          thresholds=[0.0],
+          threshold_batch_size=False,
+          expected_regex='threshold_batch_size must be a positive integer',
+      ),
+      dict(
+          testcase_name='batch_size_float',
+          labels=np.zeros((4, 4), dtype=np.float32),
+          weights_batch=np.ones((1, 4), dtype=np.float32),
+          thresholds=[0.0],
+          threshold_batch_size=1.5,
+          expected_regex='threshold_batch_size must be a positive integer',
+      ),
+      dict(
+          testcase_name='batch_size_nan',
+          labels=np.zeros((4, 4), dtype=np.float32),
+          weights_batch=np.ones((1, 4), dtype=np.float32),
+          thresholds=[0.0],
+          threshold_batch_size=float('nan'),
+          expected_regex='threshold_batch_size must be a positive integer',
+      ),
+      dict(
+          testcase_name='batch_size_inf',
+          labels=np.zeros((4, 4), dtype=np.float32),
+          weights_batch=np.ones((1, 4), dtype=np.float32),
+          thresholds=[0.0],
+          threshold_batch_size=float('inf'),
+          expected_regex='threshold_batch_size must be a positive integer',
+      ),
+  )
+  def test_estimate_confusion_matrix_batched_value_errors(
+      self,
+      labels: np.ndarray,
+      weights_batch: np.ndarray,
+      thresholds: Any,
+      threshold_batch_size: Any,
+      expected_regex: str,
+  ) -> None:
+    predictions = np.zeros((4, 4), dtype=np.float32)
+    with self.assertRaisesRegex(ValueError, expected_regex):
+      confusion_metrics.estimate_confusion_matrix_batched(
+          predictions,
+          labels,
+          weights_batch,
+          thresholds,
+          threshold_batch_size=threshold_batch_size,
+      )
+
+  def test_estimate_confusion_matrix_batched_empty_slices_and_thresholds(
+      self,
+  ) -> None:
+    predictions = np.zeros((4, 4), dtype=np.float32)
+    labels = np.zeros((4, 4), dtype=np.float32)
+
+    empty_weights = np.zeros((0, 4), dtype=np.float32)
+    tp_k0, tn_k0, fp_k0, fn_k0 = (
+        confusion_metrics.estimate_confusion_matrix_batched(
+            predictions, labels, empty_weights, [0.2, 0.5, 0.8]
+        )
+    )
+    for arr in (tp_k0, tn_k0, fp_k0, fn_k0):
+      self.assertEqual(arr.shape, (0, 3))
+      self.assertEqual(arr.dtype, np.float32)
+
+    weights_batch = np.ones((2, 4), dtype=np.float32)
+    tp_t0, tn_t0, fp_t0, fn_t0 = (
+        confusion_metrics.estimate_confusion_matrix_batched(
+            predictions, labels, weights_batch, []
+        )
+    )
+    for arr in (tp_t0, tn_t0, fp_t0, fn_t0):
+      self.assertEqual(arr.shape, (2, 0))
+      self.assertEqual(arr.dtype, np.float32)
+
+  def test_estimate_confusion_matrix_batched_nan_and_inf_predictions(
+      self,
+  ) -> None:
+    predictions = np.array(
+        [
+            [np.nan, np.inf, -np.inf, 0.5],
+            [0.0, np.nan, 1.0, -np.inf],
+        ],
+        dtype=np.float32,
+    )
+    labels = np.array(
+        [
+            [1, 1, 0, 1],
+            [0, 0, 1, 1],
+        ],
+        dtype=np.float32,
+    )
+    weights_batch = np.array([[1.0, 2.0]], dtype=np.float32)
+    thresholds = [-1.0, 0.5, 1.0]
+
+    tp_b, tn_b, fp_b, fn_b = (
+        confusion_metrics.estimate_confusion_matrix_batched(
+            predictions, labels, weights_batch, thresholds
+        )
+    )
+    np.testing.assert_allclose(tp_b[0], np.array([4.0, 3.0, 1.0]), rtol=1e-5)
+    np.testing.assert_allclose(tn_b[0], np.array([3.0, 5.0, 5.0]), rtol=1e-5)
+    np.testing.assert_allclose(fp_b[0], np.array([2.0, 0.0, 0.0]), rtol=1e-5)
+    np.testing.assert_allclose(fn_b[0], np.array([3.0, 4.0, 6.0]), rtol=1e-5)
+
+    w_exp = np.broadcast_to(weights_batch[0][:, None], predictions.shape)
+    tp_ref, tn_ref, fp_ref, fn_ref = (
+        confusion_metrics.estimate_confusion_matrix(
+            predictions, labels, w_exp, thresholds
+        )
+    )
+    np.testing.assert_allclose(tp_b[0], tp_ref, rtol=1e-5)
+    np.testing.assert_allclose(tn_b[0], tn_ref, rtol=1e-5)
+    np.testing.assert_allclose(fp_b[0], fp_ref, rtol=1e-5)
+    np.testing.assert_allclose(fn_b[0], fn_ref, rtol=1e-5)
 
   @parameterized.named_parameters(
       {

@@ -14,6 +14,7 @@
 """Confusion metrics."""
 
 from collections.abc import Sequence
+import math
 from typing import Any, Self
 
 import jax
@@ -24,6 +25,9 @@ from recml.core.metrics import base_metrics
 
 # pylint: disable=redefined-outer-name
 EPSILON = 1e-7
+_AUTO_CHUNK_MIN_ELEMENTS = 16_000_000
+_MAX_SCAN_UNROLL = 10
+_MAX_INT32_COUNT_CLASSES = 2_000_000_000
 
 
 class ConfusionMetric(base_metrics.Metric):
@@ -509,6 +513,184 @@ def precision_at_recall(
   )
 
 
+def _as_1d_thresholds(thresholds: Sequence[float]) -> jax.Array:
+  """Converts `thresholds` to a 1D float32 JAX array."""
+  thresholds_arr = jnp.asarray(thresholds, dtype=jnp.float32)
+  if thresholds_arr.ndim != 1:
+    raise ValueError(
+        f"thresholds must be 1D. Got shape {thresholds_arr.shape}."
+    )
+  return thresholds_arr
+
+
+def estimate_confusion_matrix_batched(
+    predictions: jax.Array,
+    labels: jax.Array,
+    weights_batch: jax.Array,
+    thresholds: Sequence[float] = (0.0,),
+    *,
+    threshold_batch_size: int | None = None,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+  """Estimates the confusion matrix of binary predictions across weight batches.
+
+  A prediction is classified as positive when `predictions > threshold` (strict
+  inequality).
+
+  Args:
+    predictions: The predictions of shape [*sample_dims, *class_dims].
+    labels: The labels of shape [*sample_dims, *class_dims], where non-zero
+      entries indicate positives.
+    weights_batch: A batch of `K` sample weight arrays of shape `[K,
+      *sample_dims]` with `0 <= len(sample_dims) < predictions.ndim` (so `1 <=
+      weights_batch.ndim <= predictions.ndim` and `weights_batch.shape[1:] ==
+      predictions.shape[:len(sample_dims)]`).
+    thresholds: A 1D sequence of float threshold values.
+    threshold_batch_size: Optional positive integer (`>= 1`) chunk size for
+      threshold evaluation. Values `>= len(thresholds)` (or empty `predictions`)
+      evaluate all thresholds in a single `jax.vmap`; smaller explicit values
+      chunk thresholds via `jax.lax.scan` with up to `min(threshold_batch_size,
+      10)` thresholds unrolled per scan step. When `None`, thresholds are
+      auto-chunked in 10-way unrolled scan steps once `predictions.size *
+      len(thresholds) >= 16_000_000` and `len(thresholds) > 10`, and evaluated
+      in a single `jax.vmap` otherwise.
+
+  Returns:
+    A tuple of `(tp, tn, fp, fn)` arrays, each of shape `[K, len(thresholds)]`
+    and dtype `float32`.
+
+  Raises:
+    ValueError: If `predictions.shape != labels.shape`, `weights_batch.ndim < 1`
+      or `weights_batch.ndim > predictions.ndim`, `weights_batch.shape[1:]` does
+      not match the leading dimensions of `predictions`, `thresholds` is not 1D,
+      or `threshold_batch_size` is not a positive integer.
+  """
+  if predictions.shape != labels.shape:
+    raise ValueError(
+        "Predictions and labels must have the same shape. Got"
+        f" {predictions.shape} and {labels.shape} respectively."
+    )
+  if weights_batch.ndim < 1:
+    raise ValueError(
+        "weights_batch must have at least 1 dimension. Got"
+        f" {weights_batch.ndim}."
+    )
+  sample_ndims = weights_batch.ndim - 1
+  if (
+      sample_ndims >= predictions.ndim
+      or weights_batch.shape[1:] != predictions.shape[:sample_ndims]
+  ):
+    raise ValueError(
+        "weights_batch sample dimensions do not match predictions. Got "
+        f"{weights_batch.shape} and {predictions.shape}."
+    )
+  thresholds_arr = _as_1d_thresholds(thresholds)
+  if threshold_batch_size is not None and (
+      isinstance(threshold_batch_size, bool)
+      or not isinstance(threshold_batch_size, int)
+      or threshold_batch_size <= 0
+  ):
+    raise ValueError(
+        "threshold_batch_size must be a positive integer when provided. Got"
+        f" {threshold_batch_size!r}."
+    )
+
+  k_slices = weights_batch.shape[0]
+  num_samples = math.prod(predictions.shape[:sample_ndims])
+  num_classes_per_sample = math.prod(predictions.shape[sample_ndims:])
+  num_thresholds = thresholds_arr.shape[0]
+  # Keep per-sample counts exact in int32 below ~2^31 - 1 (float32 loses
+  # integer precision above 2^24); fall back to float32 to avoid int32 overflow.
+  count_dtype = (
+      jnp.int32
+      if num_classes_per_sample < _MAX_INT32_COUNT_CLASSES
+      else jnp.float32
+  )
+
+  # Flatten to 2D (num_samples, num_classes_per_sample) to restore T(8, 128)
+  # tiling when a leading sample dimension has size 1.
+  preds_2d = predictions.reshape(num_samples, num_classes_per_sample)
+  y_true_2d = jnp.asarray(labels, dtype=jnp.bool_).reshape(
+      num_samples, num_classes_per_sample
+  )
+  pos_counts = jnp.sum(y_true_2d, axis=1, dtype=count_dtype)
+
+  def _resolve_batch_size(num_elements: int) -> int | None:
+    if threshold_batch_size is not None:
+      return threshold_batch_size
+    # 10 is the XLA:TPU v5e/v6e Multi-Output Reduction Fusion ceiling and evenly
+    # divides 200 and 500.
+    if num_elements * num_thresholds >= _AUTO_CHUNK_MIN_ELEMENTS:
+      return _MAX_SCAN_UNROLL
+    return None
+
+  def _pred_pos_for_threshold(threshold: jax.Array) -> jax.Array:
+    return jnp.sum(preds_2d > threshold, axis=1, dtype=count_dtype)
+
+  def _dense_tp_for_threshold(threshold: jax.Array) -> jax.Array:
+    return jnp.sum(
+        (preds_2d > threshold) & y_true_2d, axis=1, dtype=count_dtype
+    )
+
+  def _count_for_threshold(threshold: jax.Array) -> tuple[jax.Array, jax.Array]:
+    y_pred_pos = preds_2d > threshold
+    pred_pos = jnp.sum(y_pred_pos, axis=1, dtype=count_dtype)
+    tp_sample = jnp.sum(y_pred_pos & y_true_2d, axis=1, dtype=count_dtype)
+    return tp_sample, pred_pos
+
+  effective_batch_size = _resolve_batch_size(predictions.size)
+  use_scan = (
+      effective_batch_size is not None
+      and num_thresholds > effective_batch_size
+      and predictions.size > 0
+  )
+  if use_scan:
+    unroll = min(effective_batch_size, _MAX_SCAN_UNROLL)
+    # Split pred_pos and tp scans so boolean intermediates stay in registers
+    # instead of spilling to HBM on large sample counts.
+    _, pred_pos_t = jax.lax.scan(
+        lambda _, threshold: (None, _pred_pos_for_threshold(threshold)),
+        None,
+        thresholds_arr,
+        unroll=unroll,
+    )
+    _, tp_t = jax.lax.scan(
+        lambda _, threshold: (None, _dense_tp_for_threshold(threshold)),
+        None,
+        thresholds_arr,
+        unroll=unroll,
+    )
+  else:
+    tp_t, pred_pos_t = jax.vmap(_count_for_threshold)(thresholds_arr)
+
+  fp_t = pred_pos_t - tp_t
+  fn_t = pos_counts[None, :] - tp_t
+  num_classes_scalar = jnp.asarray(num_classes_per_sample, dtype=count_dtype)
+  tn_t = (num_classes_scalar - pos_counts)[None, :] - fp_t
+  if count_dtype == jnp.float32:
+    tn_t = jnp.maximum(tn_t, 0.0)
+
+  w_flat = jnp.asarray(weights_batch, dtype=jnp.float32).reshape(
+      k_slices, num_samples
+  )
+
+  all_counts = (
+      jnp.stack([tp_t, tn_t, fp_t, fn_t], axis=0)
+      .astype(jnp.float32)
+      .reshape(4 * num_thresholds, num_samples)
+  )
+  # Force exact float32 accumulation: TPU MXU default matmul precision uses
+  # bfloat16, which truncates integer counts above 256 (2^8).
+  contracted = jnp.matmul(
+      w_flat, all_counts.T, precision=jax.lax.Precision.HIGHEST
+  ).reshape(k_slices, 4, num_thresholds)
+  return (
+      contracted[:, 0, :],
+      contracted[:, 1, :],
+      contracted[:, 2, :],
+      contracted[:, 3, :],
+  )
+
+
 def estimate_confusion_matrix(
     predictions: jt.Float[jt.Array, "* C"],
     labels: jt.Float[jt.Array, "* C"],
@@ -522,19 +704,26 @@ def estimate_confusion_matrix(
 ]:
   """Estimates the confusion matrix of binary predictions and labels.
 
-  This uses jax.vmap to vectorize the computation over thresholds which avoids
-  several inefficiencies in the keras.metrics._ConfusionMatrixConditionCount
-  metrics.
+  Vectorizes threshold evaluation (delegating `weights is None` and lower-rank
+  weights when `predictions.ndim > 0` to `estimate_confusion_matrix_batched`,
+  which chunks thresholds on large tensors) to avoid inefficiencies in
+  `keras.metrics._ConfusionMatrixConditionCount`.
 
   Args:
     predictions: The predictions of shape [..., num_classes].
     labels: The labels of shape [..., num_classes].
-    weights: The weights of shape [..., num_classes].
+    weights: Optional weights, either `None`, full-rank `[..., num_classes]`, or
+      a leading shape prefix broadcastable to `predictions`.
     thresholds: A 1D sequence of float threshold values of len [num_thresholds].
 
   Returns:
     A tuple of true positives, true negatives, false positives, and false
-    negatives, all of shape [num_thresholds].
+    negatives, all of shape [num_thresholds] and dtype `float32`.
+
+  Raises:
+    ValueError: If `predictions.shape != labels.shape`, `weights` matches
+      neither `predictions.shape` nor a leading shape prefix of `predictions`,
+      or `thresholds` is not 1D.
   """
 
   if predictions.shape != labels.shape:
@@ -553,31 +742,42 @@ def estimate_confusion_matrix(
           f" following shapes for predictions: {predictions.shape} and weights:"
           f" {weights.shape}."
       )
-    # Broadcast weights to predictions shape and add an extra dimension for the
-    # thresholds.
-    weights = jax.lax.expand_dims(
-        weights, range(weights.ndim, predictions.ndim)
-    )
   elif weights is not None and predictions.shape != weights.shape:
     raise ValueError(
         "Predictions and weights must have the same shape. Got"
         f" {predictions.shape} and {weights.shape} respectively."
     )
 
-  y_true_pos = jnp.asarray(labels, dtype=jnp.bool)
+  if predictions.ndim > 0 and (
+      weights is None or weights.ndim < predictions.ndim
+  ):
+    weights_batch = (
+        jnp.ones((1,), dtype=jnp.float32)
+        if weights is None
+        else jnp.expand_dims(weights, axis=0)
+    )
+    tp, tn, fp, fn = estimate_confusion_matrix_batched(
+        predictions, labels, weights_batch, thresholds
+    )
+    return tp[0], tn[0], fp[0], fn[0]
+
+  thresholds_arr = _as_1d_thresholds(thresholds)
+  weights = (
+      jnp.ones_like(predictions, dtype=jnp.float32)
+      if weights is None
+      else jnp.asarray(weights, dtype=jnp.float32)
+  )
+
+  y_true_pos = jnp.asarray(labels, dtype=jnp.bool_)
   y_true_neg = jnp.logical_not(y_true_pos)
 
-  def _estimate_confusion_matrix(thresholds: jt.Scalar) -> tuple[
+  def _estimate_confusion_matrix(threshold: jt.Scalar) -> tuple[
       jt.Float[jt.Array, "* C"],
       jt.Float[jt.Array, "* C"],
       jt.Float[jt.Array, "* C"],
       jt.Float[jt.Array, "* C"],
   ]:
-    y_pred_pos = jnp.where(
-        predictions > thresholds,
-        jnp.ones_like(predictions),
-        jnp.zeros_like(predictions),
-    )
+    y_pred_pos = predictions > threshold
     y_pred_neg = jnp.logical_not(y_pred_pos)
 
     tp = jnp.logical_and(y_pred_pos, y_true_pos)
@@ -585,16 +785,16 @@ def estimate_confusion_matrix(
     fp = jnp.logical_and(y_pred_pos, y_true_neg)
     fn = jnp.logical_and(y_pred_neg, y_true_pos)
 
-    if weights is not None:
-      tp = tp * weights
-      tn = tn * weights
-      fp = fp * weights
-      fn = fn * weights
+    tp = tp * weights
+    tn = tn * weights
+    fp = fp * weights
+    fn = fn * weights
 
     return jnp.sum(tp), jnp.sum(tn), jnp.sum(fp), jnp.sum(fn)
 
-  thresholds = jnp.asarray(thresholds, dtype=jnp.float32)  # pyrefly: ignore[bad-assignment]
-  return jax.vmap(_estimate_confusion_matrix)(thresholds)  # pyrefly: ignore[bad-argument-type]
+  return jax.vmap(_estimate_confusion_matrix)(
+      thresholds_arr  # pyrefly: ignore[bad-argument-type]
+  )
 
 
 def default_thresholds(num_thresholds: int) -> np.ndarray:
