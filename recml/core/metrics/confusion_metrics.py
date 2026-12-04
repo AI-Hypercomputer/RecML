@@ -529,6 +529,7 @@ def estimate_confusion_matrix_batched(
     weights_batch: jax.Array,
     thresholds: Sequence[float] = (0.0,),
     *,
+    sparse_positive_indices: jax.Array | None = None,
     threshold_batch_size: int | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
   """Estimates the confusion matrix of binary predictions across weight batches.
@@ -539,20 +540,34 @@ def estimate_confusion_matrix_batched(
   Args:
     predictions: The predictions of shape [*sample_dims, *class_dims].
     labels: The labels of shape [*sample_dims, *class_dims], where non-zero
-      entries indicate positives.
+      entries indicate positives. Ignored for positive detection when
+      `sparse_positive_indices` is provided (only shape equality with
+      `predictions` is checked).
     weights_batch: A batch of `K` sample weight arrays of shape `[K,
       *sample_dims]` with `0 <= len(sample_dims) < predictions.ndim` (so `1 <=
       weights_batch.ndim <= predictions.ndim` and `weights_batch.shape[1:] ==
       predictions.shape[:len(sample_dims)]`).
     thresholds: A 1D sequence of float threshold values.
+    sparse_positive_indices: Optional integer indices of positive classes with
+      shape `[*sample_dims, L]`, where `L` is the number of positive-index slots
+      per sample. Requires an integer dtype and a single trailing class axis
+      (`len(class_dims) == 1`, with `num_classes = predictions.shape[-1]`).
+      Duplicate IDs along `axis=-1` and out-of-range padding IDs (`< 0` or `>=
+      num_classes`) are ignored. When `None`, positives are read from `labels`.
     threshold_batch_size: Optional positive integer (`>= 1`) chunk size for
       threshold evaluation. Values `>= len(thresholds)` (or empty `predictions`)
       evaluate all thresholds in a single `jax.vmap`; smaller explicit values
-      chunk thresholds via `jax.lax.scan` with up to `min(threshold_batch_size,
-      10)` thresholds unrolled per scan step. When `None`, thresholds are
-      auto-chunked in 10-way unrolled scan steps once `predictions.size *
-      len(thresholds) >= 16_000_000` and `len(thresholds) > 10`, and evaluated
-      in a single `jax.vmap` otherwise.
+      chunk `predictions` scans via `jax.lax.scan` with up to
+      `min(threshold_batch_size, 10)` thresholds unrolled per step. When `None`,
+      `predictions` scans auto-chunk in 10-way unrolled steps once
+      `predictions.size * len(thresholds) >= 16_000_000` and `len(thresholds) >
+      10`, and use a single `jax.vmap` otherwise. On the sparse path, `tp` is
+      evaluated separately over `sparse_positive_indices` and uses `jax.lax.map`
+      only when `sparse_positive_indices.size > 0` and either
+      `threshold_batch_size < len(thresholds)` (using `threshold_batch_size`) or
+      `threshold_batch_size is None` with `sparse_positive_indices.size *
+      len(thresholds) >= 16_000_000` and `len(thresholds) > 10` (using batch
+      size 10).
 
   Returns:
     A tuple of `(tp, tn, fp, fn)` arrays, each of shape `[K, len(thresholds)]`
@@ -562,7 +577,10 @@ def estimate_confusion_matrix_batched(
     ValueError: If `predictions.shape != labels.shape`, `weights_batch.ndim < 1`
       or `weights_batch.ndim > predictions.ndim`, `weights_batch.shape[1:]` does
       not match the leading dimensions of `predictions`, `thresholds` is not 1D,
-      or `threshold_batch_size` is not a positive integer.
+      `threshold_batch_size` is not a positive integer, or
+      `sparse_positive_indices` is provided with `len(class_dims) != 1`, a
+      rank/leading-shape mismatch against `predictions.shape[:-1]`, or a
+      non-integer dtype.
   """
   if predictions.shape != labels.shape:
     raise ValueError(
@@ -593,6 +611,27 @@ def estimate_confusion_matrix_batched(
         "threshold_batch_size must be a positive integer when provided. Got"
         f" {threshold_batch_size!r}."
     )
+  if sparse_positive_indices is not None:
+    if sample_ndims != predictions.ndim - 1:
+      raise ValueError(
+          "sparse_positive_indices requires weights_batch of shape"
+          " [K, *predictions.shape[:-1]]. Got"
+          f" weights_batch={weights_batch.shape} and"
+          f" predictions={predictions.shape}."
+      )
+    if (
+        sparse_positive_indices.ndim != predictions.ndim
+        or sparse_positive_indices.shape[:-1] != predictions.shape[:-1]
+    ):
+      raise ValueError(
+          "sparse_positive_indices shape mismatch. Got "
+          f"{sparse_positive_indices.shape} and {predictions.shape}."
+      )
+    if not jnp.issubdtype(sparse_positive_indices.dtype, jnp.integer):
+      raise ValueError(
+          "sparse_positive_indices must have an integer dtype. Got"
+          f" {sparse_positive_indices.dtype}."
+      )
 
   k_slices = weights_batch.shape[0]
   num_samples = math.prod(predictions.shape[:sample_ndims])
@@ -609,10 +648,6 @@ def estimate_confusion_matrix_batched(
   # Flatten to 2D (num_samples, num_classes_per_sample) to restore T(8, 128)
   # tiling when a leading sample dimension has size 1.
   preds_2d = predictions.reshape(num_samples, num_classes_per_sample)
-  y_true_2d = jnp.asarray(labels, dtype=jnp.bool_).reshape(
-      num_samples, num_classes_per_sample
-  )
-  pos_counts = jnp.sum(y_true_2d, axis=1, dtype=count_dtype)
 
   def _resolve_batch_size(num_elements: int) -> int | None:
     if threshold_batch_size is not None:
@@ -626,41 +661,107 @@ def estimate_confusion_matrix_batched(
   def _pred_pos_for_threshold(threshold: jax.Array) -> jax.Array:
     return jnp.sum(preds_2d > threshold, axis=1, dtype=count_dtype)
 
-  def _dense_tp_for_threshold(threshold: jax.Array) -> jax.Array:
-    return jnp.sum(
-        (preds_2d > threshold) & y_true_2d, axis=1, dtype=count_dtype
-    )
-
-  def _count_for_threshold(threshold: jax.Array) -> tuple[jax.Array, jax.Array]:
-    y_pred_pos = preds_2d > threshold
-    pred_pos = jnp.sum(y_pred_pos, axis=1, dtype=count_dtype)
-    tp_sample = jnp.sum(y_pred_pos & y_true_2d, axis=1, dtype=count_dtype)
-    return tp_sample, pred_pos
-
   effective_batch_size = _resolve_batch_size(predictions.size)
   use_scan = (
       effective_batch_size is not None
       and num_thresholds > effective_batch_size
       and predictions.size > 0
   )
-  if use_scan:
-    unroll = min(effective_batch_size, _MAX_SCAN_UNROLL)
-    # Split pred_pos and tp scans so boolean intermediates stay in registers
-    # instead of spilling to HBM on large sample counts.
-    _, pred_pos_t = jax.lax.scan(
-        lambda _, threshold: (None, _pred_pos_for_threshold(threshold)),
-        None,
-        thresholds_arr,
-        unroll=unroll,
+
+  if sparse_positive_indices is not None:
+    num_classes = predictions.shape[-1]
+    idx_int = jnp.asarray(sparse_positive_indices)
+    # Widen narrow integer dtypes: JAX weak-int promotion lattice overflows
+    # int8/int16 in `sorted_idx < num_classes` when num_classes > 127.
+    if idx_int.dtype.itemsize < 4:
+      idx_int = idx_int.astype(jnp.int32)
+    sorted_idx = jnp.sort(idx_int, axis=-1)
+    is_new = jnp.concatenate(
+        [
+            jnp.ones_like(sorted_idx[..., :1], dtype=jnp.bool_),
+            sorted_idx[..., 1:] != sorted_idx[..., :-1],
+        ],
+        axis=-1,
     )
-    _, tp_t = jax.lax.scan(
-        lambda _, threshold: (None, _dense_tp_for_threshold(threshold)),
-        None,
-        thresholds_arr,
-        unroll=unroll,
+    valid_unique = (sorted_idx >= 0) & (sorted_idx < num_classes) & is_new
+    safe_idx = jnp.where(valid_unique, sorted_idx, 0)
+    pos_preds = jnp.take_along_axis(predictions, safe_idx, axis=-1)
+    pos_preds_2d = pos_preds.reshape(
+        num_samples, sparse_positive_indices.shape[-1]
     )
+    valid_unique_2d = valid_unique.reshape(
+        num_samples, sparse_positive_indices.shape[-1]
+    )
+    pos_counts = jnp.sum(valid_unique_2d, axis=1, dtype=count_dtype)
+
+    def _tp_for_threshold(threshold: jax.Array) -> jax.Array:
+      return jnp.sum(
+          (pos_preds_2d > threshold) & valid_unique_2d,
+          axis=1,
+          dtype=count_dtype,
+      )
+
+    tp_batch_size = _resolve_batch_size(pos_preds_2d.size)
+    if (
+        tp_batch_size is not None
+        and num_thresholds > tp_batch_size
+        and pos_preds_2d.size > 0
+    ):
+      tp_t = jax.lax.map(
+          _tp_for_threshold, thresholds_arr, batch_size=tp_batch_size
+      )
+    else:
+      tp_t = jax.vmap(_tp_for_threshold)(thresholds_arr)
+
+    if use_scan:
+      unroll = min(effective_batch_size, _MAX_SCAN_UNROLL)
+      _, pred_pos_t = jax.lax.scan(
+          lambda _, threshold: (None, _pred_pos_for_threshold(threshold)),
+          None,
+          thresholds_arr,
+          unroll=unroll,
+      )
+    else:
+      pred_pos_t = jax.vmap(_pred_pos_for_threshold)(thresholds_arr)
   else:
-    tp_t, pred_pos_t = jax.vmap(_count_for_threshold)(thresholds_arr)
+    y_true_2d = jnp.asarray(labels, dtype=jnp.bool_).reshape(
+        num_samples, num_classes_per_sample
+    )
+    pos_counts = jnp.sum(y_true_2d, axis=1, dtype=count_dtype)
+
+    if use_scan:
+
+      def _dense_tp_for_threshold(threshold: jax.Array) -> jax.Array:
+        return jnp.sum(
+            (preds_2d > threshold) & y_true_2d, axis=1, dtype=count_dtype
+        )
+
+      unroll = min(effective_batch_size, _MAX_SCAN_UNROLL)
+      # Split pred_pos and tp scans so boolean intermediates stay in registers
+      # instead of spilling to HBM on large sample counts.
+      _, pred_pos_t = jax.lax.scan(
+          lambda _, threshold: (None, _pred_pos_for_threshold(threshold)),
+          None,
+          thresholds_arr,
+          unroll=unroll,
+      )
+      _, tp_t = jax.lax.scan(
+          lambda _, threshold: (None, _dense_tp_for_threshold(threshold)),
+          None,
+          thresholds_arr,
+          unroll=unroll,
+      )
+    else:
+
+      def _count_for_threshold(
+          threshold: jax.Array,
+      ) -> tuple[jax.Array, jax.Array]:
+        y_pred_pos = preds_2d > threshold
+        pred_pos = jnp.sum(y_pred_pos, axis=1, dtype=count_dtype)
+        tp_sample = jnp.sum(y_pred_pos & y_true_2d, axis=1, dtype=count_dtype)
+        return tp_sample, pred_pos
+
+      tp_t, pred_pos_t = jax.vmap(_count_for_threshold)(thresholds_arr)
 
   fp_t = pred_pos_t - tp_t
   fn_t = pos_counts[None, :] - tp_t
