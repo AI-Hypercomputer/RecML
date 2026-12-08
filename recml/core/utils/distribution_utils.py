@@ -14,6 +14,7 @@
 """Utilities for inspecting the active JAX/Keras distribution mesh."""
 
 from collections.abc import Callable
+import functools
 import math
 from typing import Any
 import weakref
@@ -152,6 +153,20 @@ def is_sharded(variable: keras.Variable) -> bool:
   return any(distribution.get_variable_layout(variable).axes)
 
 
+def bf16_table_allreduce_enabled() -> bool:
+  """Returns whether fused table gradients use bfloat16 cross-device all-reduce.
+
+  When enabled, per-device local gradient accumulation across all readers of a
+  shared table still runs in the table's variable dtype (typically `float32`),
+  and only the cross-device `psum` collective casts to `bfloat16` before casting
+  back to the variable dtype for the optimizer update.
+
+  Returns:
+    True if a distribution is active and its `bf16_table_allreduce` is truthy.
+  """
+  return bool(
+      getattr(keras.distribution.distribution(), 'bf16_table_allreduce', False)
+  )
 class FusedTableGradDataParallel(keras.distribution.DataParallel):
   """`DataParallel` that fuses gradients across reads of each replicated table.
 
@@ -168,9 +183,57 @@ class FusedTableGradDataParallel(keras.distribution.DataParallel):
   Attributes:
     fuse_table_grads: Whether this distribution opts in to fused table
       gradients. Always True.
+    bf16_table_allreduce: If True, cast the locally accumulated per-device table
+      gradient to `bfloat16` for the cross-device all-reduce, then cast back to
+      the variable dtype (`float32`) for the optimizer update.
   """
 
   fuse_table_grads = True
+
+  def __init__(
+      self,
+      *args,
+      bf16_table_allreduce: bool = False,
+      **kwargs,
+  ):
+    super().__init__(*args, **kwargs)
+    self.bf16_table_allreduce = bf16_table_allreduce
+
+
+def _tile(table_value: jax.Array, num_copies: int) -> jax.Array:
+  return jnp.tile(table_value, (num_copies,) + (1,) * (table_value.ndim - 1))
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(1, 2))
+def _tile_with_grad_dtype(
+    table_value: jax.Array, num_copies: int, grad_dtype: jax.typing.DTypeLike
+) -> jax.Array:
+  """Like `_tile`, but sums the copies' gradients in `grad_dtype`."""
+  del grad_dtype
+  return _tile(table_value, num_copies)
+
+
+def _tile_with_grad_dtype_fwd(
+    table_value: jax.Array, num_copies: int, grad_dtype: jax.typing.DTypeLike
+) -> tuple[jax.Array, None]:
+  return _tile_with_grad_dtype(table_value, num_copies, grad_dtype), None
+
+
+def _tile_with_grad_dtype_bwd(
+    num_copies: int,
+    grad_dtype: jax.typing.DTypeLike,
+    _: None,
+    g_copies: jax.Array,
+) -> tuple[jax.Array]:
+  # Dim 0 of `g_copies` is sharded over the batch axes, so XLA lowers this sum
+  # to an all-reduce in `grad_dtype`.
+  g = g_copies.astype(grad_dtype).reshape((num_copies, -1, *g_copies.shape[1:]))
+  return (g.sum(axis=0).astype(g_copies.dtype),)
+
+
+_tile_with_grad_dtype.defvjp(
+    _tile_with_grad_dtype_fwd, _tile_with_grad_dtype_bwd
+)
 
 
 # Shared per-device copies of replicated tables. Maps id(table) to a weak
@@ -182,7 +245,10 @@ _shared_table_copies_cache: dict[
 
 
 def _shared_table_copies(
-    table: keras.Variable, table_value: jax.Array, num_copies: int
+    table: keras.Variable,
+    table_value: jax.Array,
+    num_copies: int,
+    allreduce_dtype: jax.typing.DTypeLike | None = None,
 ) -> jax.Array:
   """Returns `num_copies` copies of `table_value` stacked on dim 0.
 
@@ -200,6 +266,8 @@ def _shared_table_copies(
     table: The table variable.
     table_value: The table's value in the current trace.
     num_copies: The number of devices that share the table.
+    allreduce_dtype: Optional collective dtype (e.g. `jnp.bfloat16`) used only
+      for the cross-device all-reduce after local accumulation completes.
 
   Returns:
     An array of shape `(num_copies * table.shape[0], *table.shape[1:])`.
@@ -208,7 +276,10 @@ def _shared_table_copies(
   cached = _shared_table_copies_cache.get(key)
   if cached is not None and cached[0]() is table and cached[1] is table_value:
     return cached[2]
-  copies = jnp.tile(table_value, (num_copies,) + (1,) * (table_value.ndim - 1))
+  if allreduce_dtype is not None and allreduce_dtype != table_value.dtype:
+    copies = _tile_with_grad_dtype(table_value, num_copies, allreduce_dtype)
+  else:
+    copies = _tile(table_value, num_copies)
   _shared_table_copies_cache[key] = (
       # Drops the entry, and the tracers in it, when the table goes away.
       weakref.ref(table, lambda _: _shared_table_copies_cache.pop(key, None)),
@@ -238,7 +309,9 @@ def fused_table_grad_call(
   gradient.
 
   Under a Keras autocast scope, `fn` gets the table in the scope's dtype, but
-  the table and its gradient move between devices in the variable dtype.
+  the table and its gradient accumulate and move between devices in the variable
+  dtype (unless the distribution sets `bf16_table_allreduce` for a replicated
+  table).
 
   Args:
     fn: A function of the full table and the local batch shards. Each output row
@@ -267,7 +340,8 @@ def fused_table_grad_call(
   table_axes = tuple(distribution.get_variable_layout(table).axes)
 
   # Read the table in its variable dtype and cast inside `fn`, so the table and
-  # its gradient move between devices in that dtype rather than in bf16.
+  # its gradient accumulate and move between devices in that dtype rather than
+  # in bf16 (unless `bf16_table_allreduce` is enabled for replicated tables).
   autocast_scope = keras_variables.get_autocast_scope()
   with keras_variables.AutocastScope(None):
     table_value = keras.ops.convert_to_tensor(table)
@@ -287,8 +361,14 @@ def fused_table_grad_call(
       axis_sizes = dict(
           zip(abstract_mesh.axis_names, abstract_mesh.axis_sizes, strict=True)
       )
+      allreduce_dtype = (
+          jnp.bfloat16 if bf16_table_allreduce_enabled() else None
+      )
       table_value = _shared_table_copies(
-          table, table_value, math.prod(axis_sizes[axis] for axis in batch_axes)
+          table,
+          table_value,
+          math.prod(axis_sizes[axis] for axis in batch_axes),
+          allreduce_dtype=allreduce_dtype,
       )
       table_spec = jax.P(batch_axis)
   else:

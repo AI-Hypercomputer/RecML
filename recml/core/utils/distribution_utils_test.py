@@ -18,6 +18,7 @@ import re
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
+from jax.experimental import topologies
 import jax.numpy as jnp
 import keras
 import numpy as np
@@ -569,6 +570,179 @@ class FusedTableGradTest(parameterized.TestCase):
       self.assertIn('xf32>', signature)
       self.assertNotIn('bf16', signature)
 
+  def test_bf16_table_allreduce_flag(self):
+    keras.distribution.set_distribution(None)
+    self.assertFalse(distribution_utils.bf16_table_allreduce_enabled())
+
+    device_mesh = keras.distribution.DeviceMesh(
+        (_NUM_DEVICES,), ('batch',), _DEVICES
+    )
+    keras.distribution.set_distribution(
+        keras.distribution.DataParallel(device_mesh=device_mesh)
+    )
+    self.assertFalse(distribution_utils.bf16_table_allreduce_enabled())
+
+    keras.distribution.set_distribution(
+        distribution_utils.FusedTableGradDataParallel(device_mesh=device_mesh)
+    )
+    self.assertFalse(distribution_utils.bf16_table_allreduce_enabled())
+
+    keras.distribution.set_distribution(
+        distribution_utils.FusedTableGradDataParallel(
+            device_mesh=device_mesh, bf16_table_allreduce=True
+        )
+    )
+    self.assertTrue(distribution_utils.bf16_table_allreduce_enabled())
+
+  def test_fused_table_grad_call_bf16_allreduce_hlo(self):
+    """bf16_table_allreduce emits one bf16 all-reduce and returns fp32 grad."""
+    device_mesh = keras.distribution.DeviceMesh(
+        (_NUM_DEVICES,), ('batch',), _DEVICES
+    )
+    keras.distribution.set_distribution(
+        distribution_utils.FusedTableGradDataParallel(
+            device_mesh=device_mesh, bf16_table_allreduce=True
+        )
+    )
+    vocab, dim, batch, tokens = 24, 8, _NUM_DEVICES, 3
+    rng = np.random.default_rng(0)
+    table = keras.Variable(
+        rng.normal(size=(vocab, dim)).astype(np.float32), name='table'
+    )
+    ids = [
+        rng.integers(0, vocab, size=(batch, tokens), dtype=np.int32)
+        for _ in range(3)
+    ]
+    h = rng.normal(size=(batch, dim)).astype(np.float32)
+
+    def lookup(full_table, ids):
+      return jnp.take(full_table, ids, axis=0).sum(axis=1)
+
+    def tied_logits(full_table, h):
+      return h @ full_table.T
+
+    def loss_fn(table_value, h):
+      with keras.StatelessScope(state_mapping=[(table, table_value)]):
+        outs = [
+            distribution_utils.fused_table_grad_call(lookup, table, token_ids)
+            for token_ids in ids
+        ]
+        outs.append(
+            distribution_utils.fused_table_grad_call(tied_logits, table, h)
+        )
+      return sum(jnp.sum(out) for out in outs)
+
+    grad_fn = jax.jit(jax.grad(loss_fn, argnums=(0, 1)))
+    table_grad, _ = grad_fn(table.value, h)
+    self.assertEqual(table_grad.dtype, jnp.float32)
+
+    # XLA:CPU upcasts bf16 all-reduces, so compile for TPU without a TPU.
+    # Verify both 1D ("batch",) and 2D ("replica", "fsdp") TPU batch meshes.
+    tpu_devices = topologies.get_topology_desc('v5e:2x4', platform='tpu').devices
+    for mesh_shape, axis_names in (
+        ((_NUM_DEVICES,), ('batch',)),
+        ((2, 4), ('replica', 'fsdp')),
+    ):
+      tpu_mesh = jax.sharding.Mesh(
+          np.asarray(tpu_devices).reshape(mesh_shape), axis_names
+      )
+      tpu_device_mesh = keras.distribution.DeviceMesh(
+          mesh_shape, axis_names, list(tpu_mesh.devices.flat)
+      )
+      if len(mesh_shape) == 1:
+        dist = distribution_utils.FusedTableGradDataParallel(
+            device_mesh=tpu_device_mesh,
+            bf16_table_allreduce=True,
+        )
+      else:
+        dist = keras.distribution.ModelParallel(
+            layout_map=keras.distribution.LayoutMap(tpu_device_mesh)
+        )
+        dist.fuse_table_grads = True
+        dist.bf16_table_allreduce = True
+      keras.distribution.set_distribution(dist)
+      replicated = jax.sharding.NamedSharding(tpu_mesh, jax.P())
+      hlo = (
+          grad_fn.lower(
+              jax.ShapeDtypeStruct(
+                  (vocab, dim), jnp.float32, sharding=replicated
+              ),
+              jax.ShapeDtypeStruct(
+                  (batch, dim), jnp.float32, sharding=replicated
+              ),
+          )
+          .compile()
+          .as_text()
+      )
+      # XLA:TPU lowers a single multi-axis all-reduce as one bf16 collective per
+      # mesh axis (1 on 1D, 2 on 2D: 'fsdp' then 'replica'), with zero f32
+      # table all-reduces and fp32 local scatter accumulation.
+      self.assertEqual(
+          _all_reduced_elements(hlo, f'bf16[{vocab},{dim}]'),
+          len(mesh_shape),
+      )
+      self.assertEqual(_all_reduced_elements(hlo, f'f32[{vocab},{dim}]'), 0)
+      # Local accumulation across reads stays in fp32.
+      self.assertNotRegex(hlo, rf'bf16\[{vocab},{dim}\]\S*\s+scatter\(')
+
+  def test_fused_table_grad_call_bf16_allreduce_8192_repeat_parity(self):
+    """Local 8192-repeat accumulation stays in fp32 before bf16 all-reduce."""
+    device_mesh = keras.distribution.DeviceMesh(
+        (_NUM_DEVICES,), ('batch',), _DEVICES
+    )
+    vocab, dim = 64, 8
+    repeats_per_dev = 8192
+    batch = _NUM_DEVICES * repeats_per_dev
+    rng = np.random.default_rng(42)
+    table_init = rng.normal(size=(vocab, dim)).astype(np.float32) * 0.05
+    idx_np = rng.integers(0, vocab, size=(batch,), dtype=np.int32)
+    idx_np[::2] = 0
+    coeff_np = np.full((batch, dim), 1e-4, dtype=np.float32)
+
+    def run_with_bf16(bf16_allreduce: bool) -> jax.Array:
+      keras.distribution.set_distribution(
+          distribution_utils.FusedTableGradDataParallel(
+              device_mesh=device_mesh,
+              bf16_table_allreduce=bf16_allreduce,
+          )
+      )
+      table = keras.Variable(table_init, name='table')
+      batch_sharding = jax.sharding.NamedSharding(
+          device_mesh.backend_mesh, jax.P('batch')
+      )
+      idx = jax.device_put(idx_np, batch_sharding)
+      coeff = jax.device_put(coeff_np, batch_sharding)
+
+      def loss_fn(table_value, i_in, c_in):
+        with keras.StatelessScope(state_mapping=[(table, table_value)]):
+          y1 = distribution_utils.fused_table_grad_call(
+              lambda t, i, c: jnp.sum(t[i] * c, axis=-1), table, i_in, c_in
+          )
+          y2 = distribution_utils.fused_table_grad_call(
+              lambda t, i, c: jnp.sum(t[i] * c, axis=-1), table, i_in, c_in
+          )
+        return jnp.sum(y1) + jnp.sum(y2)
+
+      return jax.jit(jax.grad(loss_fn))(table.value, idx, coeff)
+
+    g_f32 = run_with_bf16(False)
+    g_bf16 = run_with_bf16(True)
+
+    self.assertEqual(g_bf16.dtype, jnp.float32)
+    self.assertTrue(bool(jnp.all(jnp.isfinite(g_bf16))))
+    hot_rel_err = float(
+        np.max(
+            np.abs(np.asarray(g_bf16)[0] - np.asarray(g_f32)[0])
+            / np.maximum(np.abs(np.asarray(g_f32)[0]), 1e-6)
+        )
+    )
+    self.assertLess(hot_rel_err, 0.02)
+    np.testing.assert_allclose(g_bf16, g_f32, rtol=2e-2, atol=1e-4)
+
+    # Exact bit-for-bit replica agreement across all devices.
+    shards = [np.asarray(s.data) for s in g_bf16.addressable_shards]
+    for dev_i in range(1, len(shards)):
+      np.testing.assert_array_equal(shards[0], shards[dev_i])
 
 if __name__ == '__main__':
   absltest.main()
