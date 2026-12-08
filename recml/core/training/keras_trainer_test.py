@@ -13,8 +13,10 @@
 # limitations under the License.
 """Tests for Jax training library."""
 
+import functools
 import gc
 import importlib
+import json
 import os
 from typing import Any
 from unittest import mock
@@ -325,6 +327,240 @@ class KerasTrainerTest(parameterized.TestCase):
     expected_log_dir = os.path.join(model_dir, "logs", eval_name)
     self.assertTrue(os.path.exists(expected_log_dir))
     self.assertEqual(experiment.task.last_eval_name, eval_name)
+
+  def test_continuous_eval_multiplexes_eval_names_with_single_restore(self):
+    if keras.backend.backend() != "jax":
+      self.skipTest("`continuous_eval` is only supported on the Jax backend.")
+
+    model_dir = self.create_tempdir().full_path
+    seen_eval_names: list[str] = []
+    eval_names = ("validation", "eval_suite_a", "eval_suite_b")
+
+    class _TrackingTask(_KerasTask):
+      _OFFSETS = {
+          "validation": 0.0,
+          "eval_suite_a": 5.0,
+          "eval_suite_b": 10.0,
+      }
+
+      def create_dataset(
+          self, training: bool, eval_name: str | None = None
+      ) -> tf.data.Dataset:
+        if not training and eval_name is not None:
+          seen_eval_names.append(eval_name)
+        offset = self._OFFSETS.get(eval_name or "", 0.0)
+        return (
+            tf.data.Dataset.range(1000)
+            .map(
+                lambda x: (
+                    tf.cast(x, tf.float32),
+                    0.1 * tf.cast(x, tf.float32) + 3.0 + offset,
+                )
+            )
+            .batch(2)
+        )
+
+    train_trainer = keras_trainer.KerasTrainer(
+        distribution=keras.distribution.DataParallel(),
+        train_steps=4,
+        steps_per_eval=1,
+        steps_per_loop=2,
+        model_dir=model_dir,
+        checkpoint_version="v3",
+    )
+    core.run_experiment(
+        core.Experiment(_TrackingTask(), train_trainer), core.Trainer.Mode.TRAIN
+    )
+    keras.backend.clear_session()
+
+    eval_trainer = keras_trainer.KerasTrainer(
+        distribution=keras.distribution.DataParallel(),
+        steps_per_eval=1,
+        steps_per_loop=2,
+        model_dir=model_dir,
+        continuous_eval_timeout=1,
+        checkpoint_version="v3",
+    )
+    job_info_str = core.JobInfo(
+        name="validation",
+        mode=core.Trainer.Mode.CONTINUOUS_EVAL,
+        eval_names=eval_names,
+    ).to_string()
+    eval_trainer.set_job_info(job_info_str)
+    self.assertEqual(eval_trainer.job_info.eval_names, eval_names)
+
+    saved_epochs = sorted(
+        int(name)
+        for name in os.listdir(os.path.join(model_dir, "checkpoints"))
+        if name.isdigit()
+    )
+    self.assertGreaterEqual(len(saved_epochs), 2)
+    eval_epochs = saved_epochs[-2:]
+
+    with (
+        mock.patch.object(
+            keras_trainer.ocp.checkpoint_utils,
+            "checkpoints_iterator",
+            return_value=iter(eval_epochs),
+        ),
+        mock.patch.object(
+            keras_utils,
+            "restore_keras_checkpoint",
+            wraps=keras_utils.restore_keras_checkpoint,
+        ) as mock_restore,
+        mock.patch.object(
+            keras_utils.EpochSummaryCallback,
+            "on_epoch_end",
+            autospec=True,
+            side_effect=keras_utils.EpochSummaryCallback.on_epoch_end,
+        ) as on_epoch_end,
+    ):
+      core.run_experiment(
+          core.Experiment(_TrackingTask(), eval_trainer),
+          core.Trainer.Mode.CONTINUOUS_EVAL,
+      )
+
+    # Two checkpoints are written (train_steps=4, steps_per_loop=2), each
+    # evaluated across all three suites with distinct target offsets.
+    val_losses = [c.args[2]["val_loss"] for c in on_epoch_end.call_args_list]
+    self.assertLen(val_losses, 2 * len(eval_names))
+    for ckpt_idx in range(2):
+      ckpt_losses = val_losses[
+          ckpt_idx * len(eval_names) : (ckpt_idx + 1) * len(eval_names)
+      ]
+      self.assertLess(ckpt_losses[0], ckpt_losses[1])
+      self.assertLess(ckpt_losses[1], ckpt_losses[2])
+    self.assertEqual(seen_eval_names, list(eval_names))
+    # Checkpoint weights are restored once per checkpoint rather than once per
+    # multiplexed eval suite.
+    self.assertEqual(mock_restore.call_count, 2)
+    for suite_name in eval_names:
+      suite_log_dir = os.path.join(model_dir, "logs", suite_name)
+      self.assertTrue(os.path.isdir(suite_log_dir), msg=suite_log_dir)
+      self.assertNotEmpty(os.listdir(suite_log_dir), msg=suite_name)
+
+  def test_continuous_eval_multiplex_keeps_subclass_eval_callbacks(self):
+    if keras.backend.backend() != "jax":
+      self.skipTest("`continuous_eval` is only supported on the Jax backend.")
+
+    model_dir = self.create_tempdir().full_path
+    train_trainer = keras_trainer.KerasTrainer(
+        distribution=keras.distribution.DataParallel(),
+        train_steps=2,
+        steps_per_eval=1,
+        steps_per_loop=2,
+        model_dir=model_dir,
+        checkpoint_version="v3",
+    )
+    core.run_experiment(
+        core.Experiment(_KerasTask(), train_trainer), core.Trainer.Mode.TRAIN
+    )
+    keras.backend.clear_session()
+
+    class _CountingCallback(keras.callbacks.Callback):
+
+      def __init__(self):
+        super().__init__()
+        self.test_begin_count = 0
+
+      def on_test_begin(self, logs=None):
+        self.test_begin_count += 1
+
+    counting_cbk = _CountingCallback()
+
+    class _SubclassKerasTrainer(keras_trainer.KerasTrainer):
+
+      @functools.cached_property
+      def eval_callbacks(self) -> list[keras.callbacks.Callback]:
+        return [*super().eval_callbacks, counting_cbk]
+
+    eval_names = ("validation", "eval_suite_a", "eval_suite_b")
+    eval_trainer = _SubclassKerasTrainer(
+        distribution=keras.distribution.DataParallel(),
+        steps_per_eval=1,
+        steps_per_loop=2,
+        model_dir=model_dir,
+        continuous_eval_timeout=1,
+        checkpoint_version="v3",
+    )
+    eval_trainer.set_job_info(
+        core.JobInfo(
+            name="validation",
+            mode=core.Trainer.Mode.CONTINUOUS_EVAL,
+            eval_names=eval_names,
+        ).to_string()
+    )
+    core.run_experiment(
+        core.Experiment(_KerasTask(), eval_trainer),
+        core.Trainer.Mode.CONTINUOUS_EVAL,
+    )
+    self.assertEqual(counting_cbk.test_begin_count, 3)
+
+  def test_eval_rejects_job_info_eval_names(self):
+    trainer = keras_trainer.KerasTrainer(
+        model_dir=self.create_tempdir().full_path,
+        steps_per_eval=1,
+    )
+    trainer.set_job_info(
+        core.JobInfo(
+            name="validation",
+            mode=core.Trainer.Mode.EVAL,
+            eval_names=("validation", "eval_suite_a"),
+        ).to_string()
+    )
+    with self.assertRaisesRegex(
+        NotImplementedError, "`job_info.eval_names` is only supported"
+    ):
+      core.run_experiment(
+          core.Experiment(_KerasTask(), trainer), core.Trainer.Mode.EVAL
+      )
+
+  def test_job_info_eval_names_validation_and_serialization(self):
+    default_job_info = core.JobInfo(
+        name="validation", mode=core.Trainer.Mode.EVAL
+    )
+    self.assertNotIn("eval_names", json.loads(default_job_info.to_string()))
+
+    empty_eval_names_info = core.JobInfo(
+        name="validation",
+        mode=core.Trainer.Mode.CONTINUOUS_EVAL,
+        eval_names=(),
+    )
+    self.assertIsNone(empty_eval_names_info.eval_names)
+    self.assertNotIn(
+        "eval_names", json.loads(empty_eval_names_info.to_string())
+    )
+
+    for bad_seq in ("ab", b"ab"):
+      bad_eval_names: Any = bad_seq
+      with self.assertRaisesRegex(TypeError, "eval_names must be a sequence"):
+        core.JobInfo(
+            name="validation",
+            mode=core.Trainer.Mode.CONTINUOUS_EVAL,
+            eval_names=bad_eval_names,
+        )
+
+    non_str_eval_names: Any = (123,)
+    with self.assertRaisesRegex(TypeError, "must be strings"):
+      core.JobInfo(
+          name="validation",
+          mode=core.Trainer.Mode.CONTINUOUS_EVAL,
+          eval_names=non_str_eval_names,
+      )
+
+    with self.assertRaisesRegex(ValueError, "must be non-empty"):
+      core.JobInfo(
+          name="validation",
+          mode=core.Trainer.Mode.CONTINUOUS_EVAL,
+          eval_names=("validation", ""),
+      )
+
+    with self.assertRaisesRegex(ValueError, "must not contain duplicates"):
+      core.JobInfo(
+          name="validation",
+          mode=core.Trainer.Mode.CONTINUOUS_EVAL,
+          eval_names=("validation", "validation"),
+      )
 
   def test_eval_with_create_model_for_eval_override(self) -> None:
     if keras.backend.backend() == "jax":

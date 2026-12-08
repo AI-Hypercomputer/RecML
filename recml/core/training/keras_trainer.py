@@ -358,23 +358,30 @@ class KerasTrainer(core.Trainer[KerasTask]):
         ),
     ]
 
+  @property
+  def _default_eval_name(self) -> str:
+    """This job's eval name: `job_info.name`, or "validation" without one."""
+    return self.job_info.name if self.job_info is not None else "validation"
+
+  def _epoch_summary_callback(
+      self, eval_name: str
+  ) -> keras_utils.EpochSummaryCallback:
+    """Returns a summary callback that writes to `logs/<eval_name>`."""
+    return keras_utils.EpochSummaryCallback(
+        log_dir=os.path.join(self._model_dir, core.LOG_DIR),
+        steps_per_epoch=self._steps_per_loop,
+        write_steps_per_second=False,
+        # Allow eval jobs to have separate logging directories.
+        eval_subdir=eval_name,
+    )
+
   @functools.cached_property
   def eval_callbacks(self) -> list[keras.callbacks.Callback]:
     """Returns the evaluation callbacks."""
     if keras.backend.backend() == "jax":
       return [
           *self._custom_eval_callbacks,
-          keras_utils.EpochSummaryCallback(
-              log_dir=os.path.join(self._model_dir, core.LOG_DIR),
-              steps_per_epoch=self._steps_per_loop,
-              write_steps_per_second=False,
-              # Allow eval jobs to have separate logging directories.
-              eval_subdir=(
-                  self.job_info.name
-                  if self.job_info is not None
-                  else "validation"
-              ),
-          ),
+          self._epoch_summary_callback(self._default_eval_name),
       ]
     return [
         *self._custom_eval_callbacks,
@@ -384,12 +391,12 @@ class KerasTrainer(core.Trainer[KerasTask]):
         ),
     ]
 
-  def _maybe_get_dataset_kws(self, task: KerasTask) -> Mapping[str, Any]:
+  def _maybe_get_dataset_kws(
+      self, task: KerasTask, eval_name: str | None = None
+  ) -> Mapping[str, Any]:
     kws = {}
     if py_utils.has_argument(task.create_dataset, "eval_name"):
-      kws["eval_name"] = (
-          self.job_info.name if self.job_info is not None else "validation"
-      )
+      kws["eval_name"] = eval_name or self._default_eval_name
     if py_utils.has_argument(task.create_dataset, "model_dir"):
       kws["model_dir"] = self._model_dir
 
@@ -506,6 +513,10 @@ class KerasTrainer(core.Trainer[KerasTask]):
 
   def evaluate(self, task: KerasTask) -> core.Logs:
     """Evaluates a Keras model."""
+    if self.job_info is not None and self.job_info.eval_names:
+      raise NotImplementedError(
+          "`job_info.eval_names` is only supported in `continuous_eval` mode."
+      )
     dataset = task.create_dataset(
         training=False, **self._maybe_get_dataset_kws(task)
     )
@@ -603,7 +614,21 @@ class KerasTrainer(core.Trainer[KerasTask]):
     return history
 
   def evaluate_continuously(self, task: KerasTask) -> core.Logs | None:
-    """Continuously evaluates a Keras model."""
+    """Continuously evaluates a Keras model across one or more eval suites.
+
+    When `self.job_info.eval_names` is non-empty, each suite is evaluated
+    sequentially per checkpoint with summaries written under `logs/<eval_name>`.
+    `task.create_model_for_eval` is called once using the first suite's dataset
+    for `input_shapes`, and weights are restored once per checkpoint on the
+    first suite, so all multiplexed suites must share the same model graph.
+
+    Args:
+      task: The Keras task to evaluate.
+
+    Returns:
+      The evaluation logs from the last evaluated suite of the final checkpoint,
+      or `None` if no checkpoints were evaluated.
+    """
     # This is typically used for a sidecar evaluation job.
 
     if keras.backend.backend() != "jax":
@@ -611,12 +636,46 @@ class KerasTrainer(core.Trainer[KerasTask]):
           "Continuous evaluation is only supported on the Jax backend."
       )
 
-    eval_dataset = task.create_dataset(
-        training=False, **self._maybe_get_dataset_kws(task)
-    )
+    default_eval_name = self._default_eval_name
+    eval_names = (
+        self.job_info.eval_names if self.job_info is not None else None
+    ) or (default_eval_name,)
+    suite_datasets = [
+        (
+            suite_name,
+            task.create_dataset(
+                training=False,
+                **self._maybe_get_dataset_kws(task, eval_name=suite_name),
+            ),
+        )
+        for suite_name in eval_names
+    ]
+
     model = task.create_model_for_eval(
-        **self._maybe_get_model_kws(task, eval_dataset),
+        **self._maybe_get_model_kws(task, suite_datasets[0][1]),
     )
+
+    eval_suites = []
+    for suite_name, suite_dataset in suite_datasets:
+      # Keep the callbacks that subclasses add to `eval_callbacks`, and write
+      # each suite's summaries to `logs/<suite_name>`.
+      if suite_name == default_eval_name:
+        suite_callbacks = self.eval_callbacks
+      else:
+        suite_callbacks = []
+        for cbk in self.eval_callbacks:
+          if isinstance(cbk, keras_utils.EpochSummaryCallback):
+            suite_callbacks.append(self._epoch_summary_callback(suite_name))
+          else:
+            suite_callbacks.append(cbk)
+      [suite_tb_cbk] = [
+          cbk
+          for cbk in suite_callbacks
+          if isinstance(cbk, keras_utils.EpochSummaryCallback)
+      ]
+      eval_suites.append(
+          (suite_name, suite_dataset, suite_callbacks, suite_tb_cbk)
+      )
 
     def timeout_fn() -> bool:
       return tf.io.gfile.exists(self._marker_path)
@@ -669,43 +728,50 @@ class KerasTrainer(core.Trainer[KerasTask]):
         timeout_fn=timeout_fn,
     ):
       restore_callback = _RestoreCallback(self._checkpoint_dir, epoch)
-      [tb_cbk] = [
-          cbk
-          for cbk in self.eval_callbacks
-          if isinstance(cbk, keras_utils.EpochSummaryCallback)
-      ]
-      callbacks = [restore_callback, *self.eval_callbacks]
       try:
-        logging.info(f"eval | epoch: {epoch: 6d} | {steps_msg}")
-        epoch_start_time = time.time()
+        for i, (
+            suite_name,
+            suite_dataset,
+            suite_callbacks,
+            suite_tb_cbk,
+        ) in enumerate(eval_suites):
+          # Restore the checkpoint once, before the first suite.
+          if i == 0:
+            callbacks = [restore_callback, *suite_callbacks]
+          else:
+            callbacks = suite_callbacks
+          logging.info(
+              "eval (%s) | epoch: % 6d | %s", suite_name, epoch, steps_msg
+          )
+          epoch_start_time = time.time()
 
-        logging.info(
-            "[Before] Memory usage:"
-            f" {psutil.Process().memory_info().rss / 1024 ** 2:.1f} MB"
-        )
-        history = model.evaluate(
-            eval_dataset,
-            steps=self._steps_per_eval,
-            callbacks=callbacks,
-            return_dict=True,
-        )
+          logging.info(
+              "[Before] Memory usage:"
+              f" {psutil.Process().memory_info().rss / 1024 ** 2:.1f} MB"
+          )
+          history = model.evaluate(
+              suite_dataset,
+              steps=self._steps_per_eval,
+              callbacks=callbacks,
+              return_dict=True,
+          )
 
-        logging.info(
-            "[After] Memory usage:"
-            f" {psutil.Process().memory_info().rss / 1024 ** 2:.1f} MB"
-        )
-        gc.collect()
-        logging.info(
-            "[After GC] Memory usage:"
-            f" {psutil.Process().memory_info().rss / 1024 ** 2:.1f} MB"
-        )
-        epoch_dt = time.time() - epoch_start_time
-        steps_per_second = self._steps_per_eval / epoch_dt  # pyrefly: ignore[unsupported-operation]
+          logging.info(
+              "[After] Memory usage:"
+              f" {psutil.Process().memory_info().rss / 1024 ** 2:.1f} MB"
+          )
+          gc.collect()
+          logging.info(
+              "[After GC] Memory usage:"
+              f" {psutil.Process().memory_info().rss / 1024 ** 2:.1f} MB"
+          )
+          epoch_dt = time.time() - epoch_start_time
+          steps_per_second = self._steps_per_eval / epoch_dt  # pyrefly: ignore[unsupported-operation]
 
-        tb_cbk.on_epoch_end(
-            epoch,
-            self._val_logs(history, self.eval_callbacks, steps_per_second),
-        )
+          suite_tb_cbk.on_epoch_end(
+              epoch,
+              self._val_logs(history, suite_callbacks, steps_per_second),
+          )
       except FileNotFoundError:
         logging.info("Checkpoint epoch: %s did not finish writing...", epoch)
 

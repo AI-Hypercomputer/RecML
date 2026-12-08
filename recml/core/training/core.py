@@ -61,10 +61,40 @@ _JOB_INFO_ATTR = "____job_info____"
 
 @dataclasses.dataclass(frozen=True)
 class JobInfo:
-  """Job information for the trainer."""
+  """Job information for the trainer.
+
+  Attributes:
+    name: The job name. Evaluation jobs write summaries to `logs/<name>`.
+    mode: The trainer mode the job runs.
+    eval_names: The evaluation suites that a continuous evaluation job runs on
+      each checkpoint, in order, each writing summaries to `logs/<eval_name>`.
+      If `None`, the job evaluates `name` only. Standalone `evaluate` rejects
+      non-empty `eval_names`; other modes ignore it.
+  """
 
   name: str
   mode: Any
+  eval_names: tuple[str, ...] | None = None
+
+  def __post_init__(self) -> None:
+    if self.eval_names is None:
+      return
+    if isinstance(self.eval_names, (str, bytes)):
+      raise TypeError(
+          f"eval_names must be a sequence of names, got {self.eval_names!r}."
+      )
+    names = tuple(self.eval_names)
+    if not all(isinstance(name, str) for name in names):
+      raise TypeError(
+          f"All entries in `eval_names` must be strings, got {names!r}."
+      )
+    if not all(names):
+      raise ValueError(
+          f"All entries in `eval_names` must be non-empty, got {names!r}."
+      )
+    if len(set(names)) != len(names):
+      raise ValueError(f"`eval_names` must not contain duplicates: {names!r}.")
+    object.__setattr__(self, "eval_names", names or None)
 
   @classmethod
   def from_string(cls, job_info: str) -> Self:
@@ -73,7 +103,10 @@ class JobInfo:
 
   def to_string(self) -> str:
     """Converts the JobInfo to a string."""
-    return json.dumps(dataclasses.asdict(self))
+    payload = dataclasses.asdict(self)
+    if not payload.get("eval_names"):
+      payload.pop("eval_names", None)
+    return json.dumps(payload)
 
 
 class Trainer(abc.ABC, Generic[TaskT]):
