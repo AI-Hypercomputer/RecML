@@ -278,10 +278,11 @@ class SparseCoreLayerState(NamedTuple):
 def sparsecore_layer_states(model: keras.Model) -> list[SparseCoreLayerState]:
   """Returns the SparseCore state of the SparseCore layers of `model`.
 
-  Matches the JAX `keras_rs.layers.DistributedEmbedding` layers with tables on
-  SparseCore, including the one wrapped by `SparseCoreEmbeddings`. Only these
-  layers have a `_placement_to_path_to_feature_config` dict with "sparsecore"
-  as a key, so models on other backends have none.
+  Matches JAX `keras_rs.layers.DistributedEmbedding` layers with tables on
+  SparseCore, including the one wrapped by `SparseCoreEmbeddings`, via the
+  `"sparsecore"` key in `_placement_to_path_to_feature_config`. (TensorFlow
+  `DistributedEmbedding` layers also populate `"sparsecore"` there without the
+  JAX attributes below, but `sparsecore_checkpoint_utils` is JAX-only.)
 
   Args:
     model: The model being saved or restored. Must be built, along with all of
