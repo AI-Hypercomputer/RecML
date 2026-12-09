@@ -142,13 +142,15 @@ class _FakeSparseCoreLayer(keras.layers.Layer):
     super().__init__(**kwargs)
     self._num_sc_per_device = num_sc_per_device
     self._has_slots = has_slots
-    self._sparsecore_built = False
     feature_specs = _stacked_feature_specs(
         num_sc_per_device, vocabs_and_dims=vocabs_and_dims
     )
     (table_stack,) = jte_table_stacking.get_table_stacks(
         jte_embedding.get_table_specs(feature_specs)
     ).values()
+    self._placement_to_path_to_feature_config = {
+        "sparsecore": {f.name: f for f in feature_specs}
+    }
     # In a namespace, so that Keras doesn't wrap the lists for tracking.
     self._specs = types.SimpleNamespace(
         feature_specs=feature_specs, table_stack=table_stack
@@ -202,7 +204,6 @@ class _FakeSparseCoreLayer(keras.layers.Layer):
             table=table, slot=(slot,) if slot is not None else None
         )
     }
-    self._sparsecore_built = True
     self.built = True
 
   @property
@@ -543,7 +544,7 @@ class SparseCoreCheckpointUtilsTest(parameterized.TestCase):
       sparsecore_checkpoint_utils.sparsecore_layer_states(unbuilt_model)
 
     model = _build_model(2)
-    model.sc_layer._sparsecore_built = False
+    model.sc_layer.built = False
     with self.assertRaisesRegex(ValueError, "must be built"):
       sparsecore_checkpoint_utils.sparsecore_layer_states(model)
 

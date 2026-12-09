@@ -280,7 +280,8 @@ def sparsecore_layer_states(model: keras.Model) -> list[SparseCoreLayerState]:
 
   Matches the JAX `keras_rs.layers.DistributedEmbedding` layers with tables on
   SparseCore, including the one wrapped by `SparseCoreEmbeddings`. Only these
-  layers set `_sparsecore_built`, so models on other backends have none.
+  layers have a `_placement_to_path_to_feature_config` dict with "sparsecore"
+  as a key, so models on other backends have none.
 
   Args:
     model: The model being saved or restored. Must be built, along with all of
@@ -296,15 +297,15 @@ def sparsecore_layer_states(model: keras.Model) -> list[SparseCoreLayerState]:
   states = []
   # pylint: disable-next=protected-access
   for layer in model._flatten_layers(include_self=True):
-    if not getattr(layer, "built", False) or not getattr(
-        layer, "_sparsecore_built", True
-    ):
+    if not getattr(layer, "built", False):
       raise ValueError(
           "All layers of `model` must be built before inspecting SparseCore"
           f" state, but layer '{layer.name}' ({type(layer).__name__}) is not"
           " built."
       )
-    if not getattr(layer, "_sparsecore_built", False):
+    if "sparsecore" not in getattr(
+        layer, "_placement_to_path_to_feature_config", {}
+    ):
       continue
     config = getattr(layer, "_config", None)
     layout = getattr(layer, "_sparsecore_layout", None)
@@ -320,7 +321,8 @@ def sparsecore_layer_states(model: keras.Model) -> list[SparseCoreLayerState]:
           if value is None
       ]
       raise ValueError(
-          f"SparseCore layer '{layer.name}' has `_sparsecore_built=True` but"
+          f"SparseCore layer '{layer.name}' has"
+          " 'sparsecore' in `_placement_to_path_to_feature_config` but"
           f" is missing {missing}."
       )
     states.append(
