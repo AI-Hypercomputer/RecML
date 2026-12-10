@@ -22,7 +22,7 @@ import weakref
 import jax
 import jax.numpy as jnp
 import keras
-from keras.src.backend.common import variables as keras_variables
+from keras.src.backend import common as keras_backend_common
 
 # Conventional name of the mesh axis used for model/tensor parallelism. Any
 # other axis of the mesh is assumed to shard the batch.
@@ -342,8 +342,8 @@ def fused_table_grad_call(
   # Read the table in its variable dtype and cast inside `fn`, so the table and
   # its gradient accumulate and move between devices in that dtype rather than
   # in bf16 (unless `bf16_table_allreduce` is enabled for replicated tables).
-  autocast_scope = keras_variables.get_autocast_scope()
-  with keras_variables.AutocastScope(None):
+  autocast_scope = keras_backend_common.get_autocast_scope()
+  with keras_backend_common.AutocastScope(None):
     table_value = keras.ops.convert_to_tensor(table)
 
   # The mesh axis to all-gather each table dim over on every device.
