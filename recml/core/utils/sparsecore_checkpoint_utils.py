@@ -49,11 +49,10 @@ optimizer slots across TPU topologies.
 """
 
 from collections.abc import Mapping, Sequence
-import copy
 import dataclasses
 import math
 import os
-from typing import Any, NamedTuple, cast
+from typing import Any, NamedTuple
 
 from absl import logging
 from etils import epath
@@ -512,7 +511,7 @@ def _reshard_local_table(
 
 
 def reshard_stacked_array(
-    stacked_array: jax.Array,
+    stacked_array: jax.Array | np.ndarray,
     table_stack: Sequence[embedding_spec.TableSpec],
     *,
     src_num_shards: int,
@@ -523,13 +522,12 @@ def reshard_stacked_array(
 ) -> jax.Array:
   """Reshards a stacked SparseCore table or slot tensor across topologies.
 
-  Unstacks `stacked_array` (laid out for the source topology) into its logical
-  tables with `jte_table_stacking.unshard_and_unstack_tables`, then restacks
-  them for the destination topology of `table_stack` with
-  `jte_table_stacking.stack_and_shard_tables`, all in one `jax.jit`
-  computation. XLA shards the intermediate tables (whose vocab sizes need not
-  be divisible by the device count), so they stay distributed across the
-  devices of all hosts, and every process must call this in lockstep.
+  Uses a 2D `jax.shard_map` so both the source and destination stacks stay in
+  their 2D `[local_rows, stack_dim]` device shards without reshaping full stacks
+  to 3D, processing each logical table in bounded `lcm(src_num_shards,
+  dst_num_shards)`-aligned vocabulary chunks so cross-device communication is
+  scoped strictly to one small chunk at a time. Every process must call this in
+  lockstep.
 
   `stacked_array` is consumed to reduce the peak memory usage: it is donated
   when its per-device shards have the size of the result's (otherwise XLA can't
@@ -554,9 +552,9 @@ def reshard_stacked_array(
     The stacked tensor laid out for the destination topology.
 
   Raises:
-    ValueError: If the stacking layout of `table_stack` differs from the one
-      recomputed for the destination topology, e.g. because the
-      jax_tpu_embedding stacking scheme changed.
+    ValueError: If `table_stack`'s stacking layout differs from the recomputed
+      destination layout, or `stacked_array.shape` does not match the source
+      topology's stacked shape.
   """
   # TODO(b/576848327): Replace with keras_rs's cross-topology resharding once
   # supported.
@@ -573,45 +571,92 @@ def reshard_stacked_array(
   src_settings = settings_in_stack(
       table_stack, src_num_shards, src_num_sc_per_device
   )
-  stacked_spec = table_stack[0].stacked_table_spec
-  stack_name = stacked_spec.stack_name
-  src_table_stack = []
-  for spec in table_stack:
-    src_spec = copy.copy(spec)
-    src_spec.setting_in_stack = src_settings[spec.name]
-    src_table_stack.append(src_spec)
-
-  def _reshard(stacked: jax.Array) -> jax.Array:
-    tables = jte_table_stacking.unshard_and_unstack_tables(
-        src_table_stack, {stack_name: stacked}, src_num_shards
+  # Validate `stacked_array.shape` before entering `shard_map`, where a
+  # mismatched row count would slice out of bounds or misalign shard offsets.
+  expected_src_shape = (
+      sum(setting.padded_vocab_size for setting in src_settings.values()),
+      table_stack[0].setting_in_stack.padded_embedding_dim,
+  )
+  src_shape = tuple(int(dim) for dim in stacked_array.shape)
+  if src_shape != expected_src_shape:
+    raise ValueError(
+        f"Unexpected source SparseCore stack shape {src_shape} for"
+        f" src_num_shards={src_num_shards}; expected {expected_src_shape}."
     )
-    restacked = jte_table_stacking.stack_and_shard_tables(
-        list(table_stack), tables, dst_num_shards, pad_value=0.0
-    )[stack_name]
-    restacked = cast(jax.Array, restacked)
-    return restacked.reshape(-1, stacked.shape[-1]).astype(stacked.dtype)
 
+  dst_stack_vocab_size = table_stack[0].stacked_table_spec.stack_vocab_size
+  dst_shape = (dst_stack_vocab_size, src_shape[-1])
   dst_sharding = (
       out_sharding.sharding
       if isinstance(out_sharding, jax_layout.Format)
       else out_sharding
   )
-  src_shape = tuple(stacked_array.shape)
-  dst_shape = (stacked_spec.stack_vocab_size, src_shape[-1])
+  # Derive the `shard_map` device mesh from `out_sharding` when available (or
+  # `stacked_array.sharding` if `out_sharding` is `Format(None, None)`).
+  is_jax_array = isinstance(stacked_array, jax.Array)
+  ref_sharding = dst_sharding
+  if not isinstance(ref_sharding, jax.sharding.Sharding) and is_jax_array:
+    ref_sharding = stacked_array.sharding
+  layout = _build_reshard_layout(
+      src_shape=src_shape,
+      dst_stack_vocab_size=dst_stack_vocab_size,
+      dtype=stacked_array.dtype,
+      src_num_shards=src_num_shards,
+      dst_num_shards=dst_num_shards,
+      ref_sharding=ref_sharding,
+  )
+
+  def _reshard_local(local_src: jax.Array) -> jax.Array:
+    # Zero-initialize so destination padding rows beyond each table's written
+    # range (up to its padded stack vocab size) stay zero.
+    local_dst = jnp.zeros(
+        (layout.local_dst_shards * layout.dst_rows_per_sc, layout.stack_dim),
+        local_src.dtype,
+    )
+    # Row-major index in `[0, dst_groups)` matching `out_specs=("src", "sub")`.
+    dst_partition_idx = jax.lax.axis_index(
+        "src"
+    ) * layout.sub_groups + jax.lax.axis_index("sub")
+    for spec in table_stack:
+      local_dst = _reshard_local_table(
+          local_src,
+          local_dst,
+          layout=layout,
+          dst_partition_idx=dst_partition_idx,
+          spec=spec,
+          src_setting=src_settings[spec.name],
+      )
+    return local_dst
+
+  # Shard `local_src` along `"src"` (`src_groups` partitions) and `local_dst`
+  # along `("src", "sub")` (`dst_groups` partitions), leaving `"rep"`
+  # replicated; outer `jax.jit` applies any final `out_sharding`/layout.
+  reshard_body = jax.shard_map(
+      _reshard_local,
+      mesh=layout.mesh,
+      in_specs=jax.sharding.PartitionSpec("src", None),
+      out_specs=jax.sharding.PartitionSpec(("src", "sub"), None),
+      # `local_dst` starts unvarying (`jnp.zeros`) and gains `("src", "sub")`
+      # variance via `dst_partition_idx`, which `check_vma=True` rejects.
+      check_vma=False,
+  )
+
   # XLA only reuses donated buffers of the size of the output buffers, and
   # warns and keeps the others alive.
-  is_jax_array = isinstance(stacked_array, jax.Array)
   can_donate = (
       is_jax_array
       and isinstance(dst_sharding, jax.sharding.Sharding)
       and math.prod(stacked_array.sharding.shard_shape(src_shape))
       == math.prod(dst_sharding.shard_shape(dst_shape))
   )
-  resharded = jax.jit(
-      _reshard,
-      out_shardings=out_sharding,
-      donate_argnums=0 if can_donate else (),
-  )(stacked_array)
+  # Override any enclosing `jax.set_mesh(...)` context so `jax.shard_map` does
+  # not reject the internal `("src", "sub", "rep")` mesh during tracing.
+  with jax.set_mesh(layout.mesh):
+    resharded = jax.jit(
+        reshard_body,
+        out_shardings=out_sharding,
+        donate_argnums=0 if can_donate else (),
+    )(stacked_array)
   if is_jax_array and not stacked_array.is_deleted():
     stacked_array.delete()
   return resharded
