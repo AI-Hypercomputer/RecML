@@ -59,12 +59,19 @@ from absl import logging
 from etils import epath
 import jax
 from jax.experimental import layout as jax_layout
+import jax.numpy as jnp
 from jax_tpu_embedding.sparsecore.lib.nn import embedding as jte_embedding
 from jax_tpu_embedding.sparsecore.lib.nn import embedding_spec
 from jax_tpu_embedding.sparsecore.lib.nn import table_stacking as jte_table_stacking
 import keras
 import numpy as np
 import orbax.checkpoint as ocp
+
+# Target padded byte size of one global vocabulary chunk during cross-topology
+# SparseCore resharding. Accounts for TPU 128-lane minor-dimension padding so
+# XLA temporary HBM stays bounded even for large, narrow stacked tables.
+_RESHARD_CHUNK_TARGET_BYTES = 32 * 1024 * 1024
+_TPU_MINOR_TILE_SIZE = 128
 
 # Checkpoint item keys matching `keras_utils` (kept private here to avoid a
 # circular dependency with `keras_utils`).
@@ -123,6 +130,385 @@ def settings_in_stack(
       num_shards=num_shards,
       rotation=num_sc_per_device,
   )
+
+
+def _chunk_logical_rows(
+    src_num_shards: int,
+    dst_num_shards: int,
+    stack_dim: int,
+    dtype: Any,
+) -> int:
+  """Returns a logical-row chunk size aligned to both SparseCore topologies.
+
+  Because mod-sharding repeats every `lcm(src_num_shards, dst_num_shards)`
+  logical rows, any multiple of that period maps an exact slice of source rows
+  per shard to an exact slice of destination rows per shard.
+
+  Args:
+    src_num_shards: Number of SparseCore shards in the source topology.
+    dst_num_shards: Number of SparseCore shards in the destination topology.
+    stack_dim: Padded embedding dimension of the stacked table.
+    dtype: Element dtype of the stacked tensor.
+
+  Returns:
+    Chunk size in logical rows, always a positive multiple of
+    `lcm(src_num_shards, dst_num_shards)`.
+
+  Raises:
+    ValueError: If `src_num_shards`, `dst_num_shards`, or `stack_dim` is not
+      positive.
+  """
+  if src_num_shards <= 0 or dst_num_shards <= 0 or stack_dim <= 0:
+    raise ValueError(
+        "Expected positive src_num_shards, dst_num_shards, and stack_dim, got"
+        f" src_num_shards={src_num_shards}, dst_num_shards={dst_num_shards},"
+        f" stack_dim={stack_dim}."
+    )
+  period = math.lcm(src_num_shards, dst_num_shards)
+  # Account for TPU 128-lane minor-dimension padding so narrow tables stay
+  # within `_RESHARD_CHUNK_TARGET_BYTES`.
+  padded_dim = (
+      math.ceil(stack_dim / _TPU_MINOR_TILE_SIZE) * _TPU_MINOR_TILE_SIZE
+  )
+  padded_row_bytes = padded_dim * np.dtype(dtype).itemsize
+  max_rows = _RESHARD_CHUNK_TARGET_BYTES // padded_row_bytes
+  return max(1, max_rows // period) * period
+
+
+def _reshard_chunk(
+    src_chunk: jax.Array,
+    *,
+    num_valid_rows: int,
+    embedding_dim: int,
+    src_rotation: int,
+    dst_num_shards: int,
+    dst_rotation: int,
+) -> jax.Array:
+  """Converts a `[src_shards, src_rows, stack_dim]` chunk to destination layout.
+
+  Un-rotates and un-mod-shards `src_chunk` into logical rows, keeps the first
+  `num_valid_rows` rows and `embedding_dim` columns, zero-pads to a multiple of
+  `dst_num_shards` rows and `stack_dim` columns, and mod-shards and rotates for
+  the destination topology.
+
+  Args:
+    src_chunk: Source shard chunk of shape `[src_shards, src_rows, stack_dim]`.
+    num_valid_rows: Number of valid logical rows in `src_chunk`.
+    embedding_dim: Unpadded embedding dimension of the logical table.
+    src_rotation: Shard rotation of the table in the source stack.
+    dst_num_shards: Number of SparseCore shards in the destination topology.
+    dst_rotation: Shard rotation of the table in the destination stack.
+
+  Returns:
+    Destination shard chunk of shape `[dst_num_shards, dst_rows, stack_dim]`.
+  """
+  stack_dim = src_chunk.shape[-1]
+  # Undo source shard rotation and mod-sharding (logical row `r` lives at
+  # shard `(r % src_shards + src_rotation) % src_shards`, local row
+  # `r // src_shards`), then drop any trailing source padding rows.
+  unrotated = jnp.roll(src_chunk, -src_rotation, axis=0)
+  logical = jnp.swapaxes(unrotated, 0, 1).reshape(-1, stack_dim)
+  if logical.shape[0] > num_valid_rows:
+    logical = logical[:num_valid_rows]
+
+  # Strip source column padding (which may hold NaNs) and zero-pad rows to a
+  # multiple of `dst_num_shards` and columns to `stack_dim`, preserving dtype.
+  dst_rows_per_shard = math.ceil(num_valid_rows / dst_num_shards)
+  row_pad = dst_rows_per_shard * dst_num_shards - num_valid_rows
+  col_pad = stack_dim - embedding_dim
+  if row_pad or col_pad:
+    logical = jnp.pad(
+        logical[:, :embedding_dim],
+        ((0, row_pad), (0, col_pad)),
+        constant_values=jnp.asarray(0, dtype=src_chunk.dtype),
+    )
+
+  # Re-apply mod-sharding and shard rotation for the destination topology.
+  sharded = jnp.swapaxes(logical.reshape(-1, dst_num_shards, stack_dim), 0, 1)
+  return jnp.roll(sharded, dst_rotation, axis=0)
+
+
+@dataclasses.dataclass(frozen=True)
+class _ReshardLayout:
+  """Static 2D `shard_map` mesh and per-device geometry for a stack reshard.
+
+  Attributes:
+    mesh: 3D `("src", "sub", "rep")` device mesh for the reshard `shard_map`.
+    src_num_shards: Total SparseCores in the source topology.
+    dst_num_shards: Total SparseCores in the destination topology.
+    stack_dim: Padded embedding dimension of the stacked table.
+    src_rows_per_sc: Rows per SparseCore shard in the source stack.
+    dst_rows_per_sc: Rows per SparseCore shard in the destination stack.
+    src_groups: Mesh size along `"src"` (shards the source stack).
+    sub_groups: Mesh size along `"sub"` (refines destination sharding).
+    local_src_shards: Source SparseCore shards held per device.
+    local_dst_shards: Destination SparseCore shards written per device.
+    chunk_rows: Logical rows per full chunk (`lcm`-aligned to both topologies).
+  """
+
+  mesh: jax.sharding.Mesh
+  src_num_shards: int
+  dst_num_shards: int
+  stack_dim: int
+  src_rows_per_sc: int
+  dst_rows_per_sc: int
+  src_groups: int
+  sub_groups: int
+  local_src_shards: int
+  local_dst_shards: int
+  chunk_rows: int
+
+
+def _build_reshard_layout(
+    *,
+    src_shape: tuple[int, ...],
+    dst_stack_vocab_size: int,
+    dtype: Any,
+    src_num_shards: int,
+    dst_num_shards: int,
+    ref_sharding: jax.sharding.Sharding | None,
+) -> _ReshardLayout:
+  """Builds the `("src", "sub", "rep")` mesh and chunk geometry for resharding.
+
+  Args:
+    src_shape: Validated global 2D `(src_vocab_size, stack_dim)` source shape.
+    dst_stack_vocab_size: Global padded vocabulary size of the destination.
+    dtype: Element dtype of the stacked tensor.
+    src_num_shards: Total number of SparseCores of the source topology.
+    dst_num_shards: Total number of SparseCores of the destination topology.
+    ref_sharding: Reference sharding whose devices define the reshard mesh, or
+      None to fall back to the first device in `jax.devices()`.
+
+  Returns:
+    A `_ReshardLayout` with the factored mesh and per-device shard geometry.
+  """
+  if isinstance(ref_sharding, jax.sharding.NamedSharding):
+    devices = ref_sharding.mesh.devices.reshape(-1)
+  elif isinstance(ref_sharding, jax.sharding.Sharding):
+    devices = np.array(
+        sorted(ref_sharding.device_set, key=lambda device: device.id)
+    )
+  else:
+    devices = np.array(jax.devices()[:1])
+
+  num_devices = devices.size
+  dst_groups = math.gcd(dst_num_shards, num_devices)
+  # Factor `src_groups` through `dst_groups` (not `num_devices`) so `"src"`
+  # divides `("src", "sub")` in `shard_map`.
+  src_groups = math.gcd(src_num_shards, dst_groups)
+  sub_groups = dst_groups // src_groups
+  rep_groups = num_devices // dst_groups
+  if num_devices > 1 and dst_groups == 1:
+    logging.warning(
+        "Cannot shard source or destination SparseCore stack across %d devices"
+        " (src_num_shards=%d, dst_num_shards=%d, dst_groups=%d); replicating"
+        " both stacks during chunked resharding.",
+        num_devices,
+        src_num_shards,
+        dst_num_shards,
+        dst_groups,
+    )
+  elif num_devices > 1 and src_groups == 1:
+    logging.warning(
+        "Cannot shard source SparseCore stack across %d devices"
+        " (src_num_shards=%d, dst_num_shards=%d, dst_groups=%d); replicating"
+        " source stack before chunked resharding.",
+        num_devices,
+        src_num_shards,
+        dst_num_shards,
+        dst_groups,
+    )
+  elif num_devices > 1 and (
+      src_groups < num_devices or dst_groups < num_devices
+  ):
+    logging.info(
+        "Partially sharding SparseCore reshard across %d devices:"
+        " src_num_shards=%d -> %d src_groups (%dx replicated),"
+        " dst_num_shards=%d -> %d dst_groups (%dx replicated).",
+        num_devices,
+        src_num_shards,
+        src_groups,
+        sub_groups * rep_groups,
+        dst_num_shards,
+        dst_groups,
+        rep_groups,
+    )
+
+  src_vocab_size, stack_dim = src_shape
+  mesh = jax.sharding.Mesh(
+      devices.reshape(src_groups, sub_groups, rep_groups),
+      ("src", "sub", "rep"),
+  )
+  return _ReshardLayout(
+      mesh=mesh,
+      src_num_shards=src_num_shards,
+      dst_num_shards=dst_num_shards,
+      stack_dim=stack_dim,
+      src_rows_per_sc=src_vocab_size // src_num_shards,
+      dst_rows_per_sc=dst_stack_vocab_size // dst_num_shards,
+      src_groups=src_groups,
+      sub_groups=sub_groups,
+      local_src_shards=src_num_shards // src_groups,
+      local_dst_shards=dst_num_shards // dst_groups,
+      chunk_rows=_chunk_logical_rows(
+          src_num_shards, dst_num_shards, stack_dim, dtype
+      ),
+  )
+
+
+def _reshard_local_chunk(
+    local_src: jax.Array,
+    local_dst: jax.Array,
+    *,
+    layout: _ReshardLayout,
+    dst_partition_idx: jax.Array,
+    src_start: jax.Array | int,
+    dst_start: jax.Array | int,
+    num_valid_rows: int,
+    embedding_dim: int,
+    src_rotation: int,
+    dst_rotation: int,
+) -> jax.Array:
+  """Gathers, reshards, and writes one vocabulary chunk into `local_dst`.
+
+  Args:
+    local_src: 2D `[local_src_shards * src_rows_per_sc, stack_dim]` shard.
+    local_dst: 2D `[local_dst_shards * dst_rows_per_sc, stack_dim]` output.
+    layout: Static mesh and shard geometry for this reshard.
+    dst_partition_idx: Row-major `("src", "sub")` index in `[0, dst_groups)`.
+    src_start: Starting row offset within each source SparseCore shard.
+    dst_start: Starting row offset within each destination SparseCore shard.
+    num_valid_rows: Static positive count of logical rows in this chunk.
+    embedding_dim: Unpadded embedding dimension of the logical table.
+    src_rotation: Shard rotation of the table in the source stack.
+    dst_rotation: Shard rotation of the table in the destination stack.
+
+  Returns:
+    Updated 2D `local_dst` with this chunk written.
+  """
+  src_rows = math.ceil(num_valid_rows / layout.src_num_shards)
+  dst_rows = math.ceil(num_valid_rows / layout.dst_num_shards)
+
+  # Slice each local source shard and gather across `"src"` ->
+  # `[src_num_shards, src_rows, stack_dim]` to bound communication and HBM.
+  local_chunk = jax.vmap(
+      lambda shard_idx: jax.lax.dynamic_slice(
+          local_src,
+          (shard_idx * layout.src_rows_per_sc + src_start, 0),
+          (src_rows, layout.stack_dim),
+      )
+  )(jnp.arange(layout.local_src_shards))
+  src_chunk = (
+      jax.lax.all_gather(local_chunk, "src", axis=0, tiled=True)
+      if layout.src_groups > 1
+      else local_chunk
+  )
+
+  dst_chunk = _reshard_chunk(
+      src_chunk,
+      num_valid_rows=num_valid_rows,
+      embedding_dim=embedding_dim,
+      src_rotation=src_rotation,
+      dst_num_shards=layout.dst_num_shards,
+      dst_rotation=dst_rotation,
+  )
+
+  # Extract this partition's destination shards and update `local_dst`.
+  local_dst_chunk = jax.lax.dynamic_slice(
+      dst_chunk,
+      (dst_partition_idx * layout.local_dst_shards, 0, 0),
+      (layout.local_dst_shards, dst_rows, layout.stack_dim),
+  )
+  for shard_idx in range(layout.local_dst_shards):
+    local_dst = jax.lax.dynamic_update_slice(
+        local_dst,
+        local_dst_chunk[shard_idx],
+        (shard_idx * layout.dst_rows_per_sc + dst_start, 0),
+    )
+  return local_dst
+
+
+def _reshard_local_table(
+    local_src: jax.Array,
+    local_dst: jax.Array,
+    *,
+    layout: _ReshardLayout,
+    dst_partition_idx: jax.Array,
+    spec: embedding_spec.TableSpec,
+    src_setting: embedding_spec.TableSettingInStack,
+) -> jax.Array:
+  """Reshards one logical table from `local_src` into `local_dst` in chunks.
+
+  Splits `spec.vocabulary_size` into `num_full_chunks` fixed-size chunks of
+  `layout.chunk_rows` logical rows (a multiple of `lcm(src_num_shards,
+  dst_num_shards)`, so per-shard row counts are exact inside `fori_loop`),
+  followed by an optional tail remainder `rem_rows`.
+
+  Args:
+    local_src: This device's 2D source stack shard.
+    local_dst: Running 2D destination stack shard; must be zero-initialized by
+      the caller (per-table stack padding rows are not overwritten). Inside
+      `jax.shard_map`, callers must pass `check_vma=False` (or pre-cast
+      `local_dst` to match the varying manual axes of `local_src` and
+      `dst_partition_idx`) so `fori_loop` carry VMA types match.
+    layout: Static mesh and shard geometry for this reshard.
+    dst_partition_idx: Row-major `("src", "sub")` index in `[0, dst_groups)`.
+    spec: Destination `TableSpec` of the logical table to reshard.
+    src_setting: Stacking offset and rotation of `spec` in the source stack.
+
+  Returns:
+    Updated 2D `local_dst` with `spec`'s rows populated.
+  """
+  dst_setting = spec.setting_in_stack
+  num_full_chunks, rem_rows = divmod(spec.vocabulary_size, layout.chunk_rows)
+  # `layout.chunk_rows` divides evenly by both `src_num_shards` and
+  # `dst_num_shards`, so every full chunk advances per-shard offsets cleanly.
+  chunk_src_rows = layout.chunk_rows // layout.src_num_shards
+  chunk_dst_rows = layout.chunk_rows // layout.dst_num_shards
+
+  def _step(
+      acc: jax.Array,
+      src_start: jax.Array | int,
+      dst_start: jax.Array | int,
+      num_valid_rows: int,
+  ) -> jax.Array:
+    return _reshard_local_chunk(
+        local_src,
+        acc,
+        layout=layout,
+        dst_partition_idx=dst_partition_idx,
+        src_start=src_start,
+        dst_start=dst_start,
+        num_valid_rows=num_valid_rows,
+        embedding_dim=spec.embedding_dim,
+        src_rotation=src_setting.shard_rotation,
+        dst_rotation=dst_setting.shard_rotation,
+    )
+
+  # Use `fori_loop` so HLO size stays O(1) per table instead of unrolling every
+  # chunk into the compiled graph.
+  if num_full_chunks > 0:
+    local_dst = jax.lax.fori_loop(
+        0,
+        num_full_chunks,
+        lambda i, acc: _step(
+            acc,
+            src_setting.row_offset_in_shard + i * chunk_src_rows,
+            dst_setting.row_offset_in_shard + i * chunk_dst_rows,
+            layout.chunk_rows,
+        ),
+        local_dst,
+    )
+  # Handle the trailing partial chunk separately because its static slice shape
+  # (`rem_rows < layout.chunk_rows`) differs from the fixed `fori_loop` body.
+  if rem_rows > 0:
+    local_dst = _step(
+        local_dst,
+        src_setting.row_offset_in_shard + num_full_chunks * chunk_src_rows,
+        dst_setting.row_offset_in_shard + num_full_chunks * chunk_dst_rows,
+        rem_rows,
+    )
+  return local_dst
 
 
 def reshard_stacked_array(

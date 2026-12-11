@@ -470,6 +470,339 @@ class SparseCoreCheckpointUtilsTest(parameterized.TestCase):
     )
     np.testing.assert_array_equal(np.asarray(actual), stacked)
 
+  @parameterized.named_parameters(
+      ("narrow_f32_128_lane", 32, 8, 56, np.float32, 65536),
+      ("wide_f32_256_lane", 32, 8, 129, np.float32, 32768),
+      ("narrow_bf16_128_lane", 32, 8, 56, jax.numpy.bfloat16, 131072),
+      ("single_shard_exact_budget", 1, 1, 1, np.float32, 65536),
+      ("non_divisible_budget_floor", 3, 1, 257, np.float32, 21843),
+      ("period_exceeds_budget", 1009, 1013, 56, np.float32, 1009 * 1013),
+  )
+  def test_chunk_logical_rows_respects_padded_byte_budget_and_period(
+      self, src_num_shards, dst_num_shards, stack_dim, dtype, expected_rows
+  ):
+    actual = sparsecore_checkpoint_utils._chunk_logical_rows(
+        src_num_shards, dst_num_shards, stack_dim, dtype
+    )
+    self.assertEqual(actual, expected_rows)
+    self.assertEqual(actual % np.lcm(src_num_shards, dst_num_shards), 0)
+
+  @parameterized.named_parameters(
+      ("zero_src_shards", 0, 8, 56),
+      ("negative_src_shards", -4, 8, 56),
+      ("zero_dst_shards", 8, 0, 56),
+      ("negative_dst_shards", 8, -4, 56),
+      ("zero_stack_dim", 8, 4, 0),
+      ("negative_stack_dim", 8, 4, -129),
+  )
+  def test_chunk_logical_rows_rejects_non_positive_inputs(
+      self, src_num_shards, dst_num_shards, stack_dim
+  ):
+    with self.assertRaisesRegex(ValueError, "Expected positive"):
+      sparsecore_checkpoint_utils._chunk_logical_rows(
+          src_num_shards, dst_num_shards, stack_dim, np.float32
+      )
+
+  @parameterized.named_parameters(
+      ("shrink_padded_rem", 4, 2, 1, 0, 7, 6, 8, np.float32),
+      ("full_chunk_col_pad_only", 4, 2, 1, 0, 8, 6, 8, np.float32),
+      ("grow_unpadded_dst_aligned", 2, 4, 1, 2, 8, 8, 8, np.float32),
+      ("bfloat16_non_divisible", 3, 2, 2, 1, 5, 5, 8, jax.numpy.bfloat16),
+  )
+  def test_reshard_chunk_unshards_pads_and_rotates(
+      self,
+      src_shards,
+      dst_shards,
+      src_rot,
+      dst_rot,
+      num_valid_rows,
+      embedding_dim,
+      stack_dim,
+      dtype,
+  ):
+    logical = (
+        np.random.default_rng(0)
+        .normal(size=(num_valid_rows, embedding_dim))
+        .astype(dtype)
+    )
+    src_pad_rows = int(np.ceil(num_valid_rows / src_shards)) * src_shards
+    src_padded = np.full((src_pad_rows, stack_dim), np.nan, dtype=dtype)
+    src_padded[:num_valid_rows, :embedding_dim] = logical
+    src_chunk = np.roll(
+        src_padded.reshape(-1, src_shards, stack_dim).swapaxes(0, 1),
+        src_rot,
+        axis=0,
+    )
+
+    dst_pad_rows = int(np.ceil(num_valid_rows / dst_shards)) * dst_shards
+    dst_padded = np.zeros((dst_pad_rows, stack_dim), dtype=dtype)
+    dst_padded[:num_valid_rows, :embedding_dim] = logical
+    expected = np.roll(
+        dst_padded.reshape(-1, dst_shards, stack_dim).swapaxes(0, 1),
+        dst_rot,
+        axis=0,
+    )
+
+    actual = sparsecore_checkpoint_utils._reshard_chunk(
+        jax.numpy.asarray(src_chunk),
+        num_valid_rows=num_valid_rows,
+        embedding_dim=embedding_dim,
+        src_rotation=src_rot,
+        dst_num_shards=dst_shards,
+        dst_rotation=dst_rot,
+    )
+
+    self.assertEqual(actual.dtype, dtype)
+    np.testing.assert_array_equal(np.asarray(actual), expected)
+
+  @parameterized.named_parameters(
+      ("shrink_4_to_2", None, 4, 2),
+      ("grow_single_chip_to_all", 1, 4, 2),
+  )
+  def test_reshard_local_table_multi_chunk_shard_map(
+      self,
+      src_global_device_count,
+      src_num_sc_per_device,
+      dst_num_sc_per_device,
+  ):
+    num_devices = jax.device_count()
+    src_num_shards = (
+        src_global_device_count or num_devices
+    ) * src_num_sc_per_device
+    dst_num_shards = num_devices * dst_num_sc_per_device
+    period = int(np.lcm(src_num_shards, dst_num_shards))
+    vocabs_and_dims = {
+        "exact_chunks": (2 * period, 6),
+        "chunks_and_rem": (2 * period + 5, 8),
+        "rem_only": (3, 4),
+    }
+    src_specs = _stacked_feature_specs(
+        src_num_sc_per_device,
+        vocabs_and_dims=vocabs_and_dims,
+        global_device_count=src_global_device_count,
+    )
+    dst_specs = _stacked_feature_specs(
+        dst_num_sc_per_device, vocabs_and_dims=vocabs_and_dims
+    )
+    (src_table_stack,) = jte_table_stacking.get_table_stacks(
+        jte_embedding.get_table_specs(src_specs)
+    ).values()
+    (dst_table_stack,) = jte_table_stacking.get_table_stacks(
+        jte_embedding.get_table_specs(dst_specs)
+    ).values()
+    src_settings = sparsecore_checkpoint_utils.settings_in_stack(
+        dst_table_stack, src_num_shards, src_num_sc_per_device
+    )
+
+    tables = _random_tables(vocabs_and_dims)
+    stack_name = src_table_stack[0].stacked_table_spec.stack_name
+    # Fill source padding with NaN to verify both full chunks and remainders
+    # zero-pad cleanly while leaving per-table stack padding rows at zero.
+    src_stacked = np.asarray(
+        jte_table_stacking.stack_and_shard_tables(
+            list(src_table_stack),
+            [tables[spec.name] for spec in src_table_stack],
+            src_num_shards,
+            pad_value=np.nan,
+        )[stack_name]
+    ).reshape(-1, 8)
+    expected = _stack(dst_table_stack, tables, dst_num_shards)
+
+    with mock.patch.object(
+        sparsecore_checkpoint_utils, "_RESHARD_CHUNK_TARGET_BYTES", 1
+    ):
+      layout = sparsecore_checkpoint_utils._build_reshard_layout(
+          src_shape=src_stacked.shape,
+          dst_stack_vocab_size=(
+              dst_table_stack[0].stacked_table_spec.stack_vocab_size
+          ),
+          dtype=np.float32,
+          src_num_shards=src_num_shards,
+          dst_num_shards=dst_num_shards,
+          ref_sharding=_sparsecore_sharding(),
+      )
+    self.assertEqual(layout.chunk_rows, period)
+
+    def _reshard_local(local_src: jax.Array) -> jax.Array:
+      local_dst = jax.numpy.zeros(
+          (layout.local_dst_shards * layout.dst_rows_per_sc, layout.stack_dim),
+          local_src.dtype,
+      )
+      dst_partition_idx = jax.lax.axis_index(
+          "src"
+      ) * layout.sub_groups + jax.lax.axis_index("sub")
+      for spec in dst_table_stack:
+        local_dst = sparsecore_checkpoint_utils._reshard_local_table(
+            local_src,
+            local_dst,
+            layout=layout,
+            dst_partition_idx=dst_partition_idx,
+            spec=spec,
+            src_setting=src_settings[spec.name],
+        )
+      return local_dst
+
+    src_sharding = jax.sharding.NamedSharding(
+        layout.mesh, jax.sharding.PartitionSpec("src", None)
+    )
+    reshard_fn = jax.jit(
+        jax.shard_map(
+            _reshard_local,
+            mesh=layout.mesh,
+            in_specs=jax.sharding.PartitionSpec("src", None),
+            out_specs=jax.sharding.PartitionSpec(("src", "sub"), None),
+            check_vma=False,
+        )
+    )
+    actual = reshard_fn(jax.device_put(src_stacked, src_sharding))
+
+    np.testing.assert_array_equal(np.asarray(actual), expected)
+
+  def test_build_reshard_layout_factors_mesh(self):
+    num_devices = jax.device_count()
+    sharding = _sparsecore_sharding()
+    layout = sparsecore_checkpoint_utils._build_reshard_layout(
+        src_shape=(num_devices * 40, 12),
+        dst_stack_vocab_size=num_devices * 14,
+        dtype=np.float32,
+        src_num_shards=num_devices * 4,
+        dst_num_shards=num_devices * 2,
+        ref_sharding=sharding,
+    )
+    self.assertEqual(layout.mesh.devices.shape, (num_devices, 1, 1))
+    self.assertEqual(layout.src_num_shards, num_devices * 4)
+    self.assertEqual(layout.dst_num_shards, num_devices * 2)
+    self.assertEqual(layout.stack_dim, 12)
+    self.assertEqual(layout.src_rows_per_sc, 10)
+    self.assertEqual(layout.dst_rows_per_sc, 7)
+    self.assertEqual(layout.src_groups, num_devices)
+    self.assertEqual(layout.sub_groups, 1)
+    self.assertEqual(layout.local_src_shards, 4)
+    self.assertEqual(layout.local_dst_shards, 2)
+    self.assertEqual(
+        layout.chunk_rows,
+        sparsecore_checkpoint_utils._chunk_logical_rows(
+            num_devices * 4, num_devices * 2, 12, np.float32
+        ),
+    )
+
+    fallback = sparsecore_checkpoint_utils._build_reshard_layout(
+        src_shape=(32, 8),
+        dst_stack_vocab_size=16,
+        dtype=np.float32,
+        src_num_shards=4,
+        dst_num_shards=2,
+        ref_sharding=None,
+    )
+    self.assertEqual(fallback.mesh.devices.shape, (1, 1, 1))
+
+    single_device = sparsecore_checkpoint_utils._build_reshard_layout(
+        src_shape=(32, 8),
+        dst_stack_vocab_size=16,
+        dtype=np.float32,
+        src_num_shards=4,
+        dst_num_shards=2,
+        ref_sharding=jax.sharding.make_single_device_sharding(jax.devices()[0]),
+    )
+    self.assertEqual(single_device.mesh.devices.shape, (1, 1, 1))
+
+  def test_build_reshard_layout_logs_replication(self):
+    num_devices = jax.device_count()
+    if num_devices < 4:
+      self.skipTest("Requires at least 4 devices.")
+    sharding = _sparsecore_sharding()
+    with self.assertLogs(level="WARNING") as warn_logs:
+      coprime = sparsecore_checkpoint_utils._build_reshard_layout(
+          src_shape=(24, 8),
+          dst_stack_vocab_size=num_devices * 16,
+          dtype=np.float32,
+          src_num_shards=3,
+          dst_num_shards=num_devices * 2,
+          ref_sharding=sharding,
+      )
+    self.assertEqual(coprime.mesh.devices.shape, (1, num_devices, 1))
+    self.assertEqual(coprime.src_groups, 1)
+    self.assertEqual(coprime.sub_groups, num_devices)
+    self.assertEqual(coprime.local_src_shards, 3)
+    self.assertEqual(coprime.local_dst_shards, 2)
+    self.assertEqual(coprime.src_rows_per_sc, 8)
+    self.assertEqual(coprime.dst_rows_per_sc, 8)
+    self.assertIn(
+        f"Cannot shard source SparseCore stack across {num_devices} devices"
+        f" (src_num_shards=3, dst_num_shards={num_devices * 2},"
+        f" dst_groups={num_devices}); replicating source stack before chunked"
+        " resharding.",
+        "\n".join(warn_logs.output),
+    )
+
+    with self.assertLogs(level="WARNING") as both_warn_logs:
+      dst_coprime = sparsecore_checkpoint_utils._build_reshard_layout(
+          src_shape=(num_devices * 16, 8),
+          dst_stack_vocab_size=24,
+          dtype=np.float32,
+          src_num_shards=num_devices * 2,
+          dst_num_shards=3,
+          ref_sharding=sharding,
+      )
+    self.assertEqual(dst_coprime.mesh.devices.shape, (1, 1, num_devices))
+    self.assertEqual(dst_coprime.src_groups, 1)
+    self.assertEqual(dst_coprime.sub_groups, 1)
+    self.assertEqual(dst_coprime.local_src_shards, num_devices * 2)
+    self.assertEqual(dst_coprime.local_dst_shards, 3)
+    self.assertEqual(dst_coprime.src_rows_per_sc, 8)
+    self.assertEqual(dst_coprime.dst_rows_per_sc, 8)
+    self.assertIn(
+        "Cannot shard source or destination SparseCore stack across"
+        f" {num_devices} devices (src_num_shards={num_devices * 2},"
+        " dst_num_shards=3, dst_groups=1); replicating both stacks during"
+        " chunked resharding.",
+        "\n".join(both_warn_logs.output),
+    )
+
+    with self.assertLogs(level="INFO") as info_logs:
+      replicated = sparsecore_checkpoint_utils._build_reshard_layout(
+          src_shape=(32, 8),
+          dst_stack_vocab_size=16,
+          dtype=np.float32,
+          src_num_shards=4,
+          dst_num_shards=2,
+          ref_sharding=sharding,
+      )
+    rep = num_devices // 2
+    self.assertEqual(replicated.mesh.devices.shape, (2, 1, rep))
+    self.assertEqual(replicated.src_groups, 2)
+    self.assertEqual(replicated.sub_groups, 1)
+    self.assertEqual(replicated.local_src_shards, 2)
+    self.assertEqual(replicated.local_dst_shards, 1)
+    self.assertIn(
+        f"Partially sharding SparseCore reshard across {num_devices} devices:"
+        f" src_num_shards=4 -> 2 src_groups ({rep}x replicated),"
+        f" dst_num_shards=2 -> 2 dst_groups ({rep}x replicated).",
+        "\n".join(info_logs.output),
+    )
+
+    with self.assertLogs(level="INFO") as partial_logs:
+      partial = sparsecore_checkpoint_utils._build_reshard_layout(
+          src_shape=(20, 8),
+          dst_stack_vocab_size=28,
+          dtype=np.float32,
+          src_num_shards=2,
+          dst_num_shards=4,
+          ref_sharding=sharding,
+      )
+    dst_rep = num_devices // 4
+    self.assertEqual(partial.mesh.devices.shape, (2, 2, dst_rep))
+    self.assertEqual(partial.src_groups, 2)
+    self.assertEqual(partial.sub_groups, 2)
+    self.assertEqual(partial.src_rows_per_sc, 10)
+    self.assertEqual(partial.dst_rows_per_sc, 7)
+    self.assertIn(
+        f"Partially sharding SparseCore reshard across {num_devices} devices:"
+        f" src_num_shards=2 -> 2 src_groups ({2 * dst_rep}x replicated),"
+        f" dst_num_shards=4 -> 4 dst_groups ({dst_rep}x replicated).",
+        "\n".join(partial_logs.output),
+    )
+
   def test_reshard_stacked_array_rejects_unexpected_layout(self):
     # Stacked with another shard rotation than `keras_rs` uses.
     table_stack = _table_stack(num_sc_per_device=4, rotation=1)
