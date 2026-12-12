@@ -23,6 +23,7 @@ from unittest import mock
 
 from absl import flags
 from absl.testing import absltest
+from absl.testing import flagsaver
 from absl.testing import parameterized
 import keras
 from recml.core.training import core
@@ -196,7 +197,13 @@ class KerasTrainerTest(parameterized.TestCase):
       core.run_experiment(experiment, core.Trainer.Mode.TRAIN)
       keras.backend.clear_session()
 
-    history = core.run_experiment(experiment, mode)
+    with flagsaver.flagsaver(
+        allow_legacy_v2_checkpoints=(
+            mode == core.Trainer.Mode.CONTINUOUS_EVAL
+            and checkpoint_version == keras_utils.CheckpointVersion.V2
+        )
+    ):
+      history = core.run_experiment(experiment, mode)
 
     if (
         mode in [core.Trainer.Mode.TRAIN, core.Trainer.Mode.TRAIN_AND_EVAL]
@@ -281,7 +288,12 @@ class KerasTrainerTest(parameterized.TestCase):
 
     # Evaluates the latest checkpoint (epoch 2). The eval callbacks see
     # `model._initial_epoch` set to the evaluated epoch + 1.
-    core.run_experiment(experiment, core.Trainer.Mode.CONTINUOUS_EVAL)
+    with flagsaver.flagsaver(
+        allow_legacy_v2_checkpoints=(
+            checkpoint_version == keras_utils.CheckpointVersion.V2
+        )
+    ):
+      core.run_experiment(experiment, core.Trainer.Mode.CONTINUOUS_EVAL)
 
     self.assertEqual(initial_epoch_callback.initial_epochs, [3])
 

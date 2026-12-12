@@ -1445,7 +1445,14 @@ class SparseCoreCheckpointUtilsTest(parameterized.TestCase):
       manager.restore_model_variables(dst_model, 5)
       manager.close()
     else:
-      keras_utils.restore_keras_checkpoint(ckpt_dir, model=dst_model, epoch=5)
+      keras_utils.restore_keras_checkpoint(
+          ckpt_dir,
+          model=dst_model,
+          epoch=5,
+          allow_legacy_v2=(
+              manager_cls is keras_utils.KerasOrbaxCheckpointManagerV2
+          ),
+      )
 
     layer = dst_model.sc_layer
     (slot,) = layer.stack_variables.slot
@@ -1512,7 +1519,27 @@ class SparseCoreCheckpointUtilsTest(parameterized.TestCase):
     # restored, but it has no saved topology.
     dst_model = _build_model(2, sc_layer_name="renamed_sc_emb")
     with self.assertRaisesRegex(ValueError, "has no saved SparseCore topology"):
+      keras_utils.restore_keras_checkpoint(
+          ckpt_dir, model=dst_model, epoch=5, allow_legacy_v2=True
+      )
+
+  def test_rejected_v2_restore_leaves_sparsecore_model_intact(self):
+    ckpt_dir = self.create_tempdir().full_path
+    _save_checkpoint(
+        keras_utils.KerasOrbaxCheckpointManagerV2, ckpt_dir, _build_model(4)
+    )
+    tables = _random_tables()
+    dst_model = _build_model(2)
+    dst_model.sc_layer.set_tables(tables, tables)
+    table = dst_model.sc_layer.stack_variables.table
+    with self.assertRaisesRegex(ValueError, "allow_legacy_v2_checkpoints"):
       keras_utils.restore_keras_checkpoint(ckpt_dir, model=dst_model, epoch=5)
+
+    self.assertIs(table._layout, dst_model.sc_layer._sparsecore_layout)
+    self.assertFalse(dst_model.dense.kernel.value.is_deleted())
+    restored = dst_model.sc_layer.get_tables(table)
+    for name, expected in tables.items():
+      np.testing.assert_allclose(restored[name], expected, err_msg=name)
 
   @parameterized.named_parameters(
       ("restore_keras_checkpoint", False),
@@ -1568,7 +1595,7 @@ class SparseCoreCheckpointUtilsTest(parameterized.TestCase):
         self.assertRaisesRegex(ValueError, "Failed to read the metadata"),
     ):
       keras_utils.restore_keras_checkpoint(
-          ckpt_dir, model=_build_model(2), epoch=5
+          ckpt_dir, model=_build_model(2), epoch=5, allow_legacy_v2=True
       )
 
   def test_restore_without_saved_topology(self):
