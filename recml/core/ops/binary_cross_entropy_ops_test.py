@@ -13,6 +13,7 @@
 # limitations under the License.
 """Tests for binary_cross_entropy_ops."""
 
+import types
 from unittest import mock
 
 from absl import logging
@@ -1391,6 +1392,94 @@ class BinaryCrossEntropyOpsTest(parameterized.TestCase):
           out_specs=P('dp'),
           check_vma=False,
       )(activations, targets)
+
+  def test_supports_pallas_sublane_gather(self):
+    cpu_dev = types.SimpleNamespace(platform='cpu')
+    tpu_dev = types.SimpleNamespace(platform='tpu')
+    with mock.patch.object(
+        jax, 'devices', autospec=True, return_value=[cpu_dev]
+    ):
+      self.assertFalse(
+          binary_cross_entropy_ops._supports_pallas_sublane_gather()
+      )
+    for generation, expected in ((3, False), (4, False), (5, True), (6, True)):
+      fake_info = types.SimpleNamespace(generation=generation)
+      with (
+          mock.patch.object(
+              jax, 'devices', autospec=True, return_value=[tpu_dev]
+          ),
+          mock.patch.object(
+              pltpu, 'get_tpu_info', autospec=True, return_value=fake_info
+          ),
+      ):
+        self.assertEqual(
+            binary_cross_entropy_ops._supports_pallas_sublane_gather(),
+            expected,
+        )
+
+  def test_balanced_block_v_and_vmem_pos_fusion(self):
+    for vocab in (121088, 99072):
+      self.assertEqual(
+          binary_cross_entropy_ops._balanced_block_v(vocab, 6144, 128), 5504
+      )
+
+    k_act, k_emb, k_tgt, k_mask = jax.random.split(jax.random.PRNGKey(2026), 4)
+    activations = jax.random.normal(k_act, (24, 100, 96))
+    embeddings = jax.random.normal(k_emb, (1003, 96))
+    raw_targets = jax.random.randint(k_tgt, (24, 100, 16), 0, 1003)
+    targets = jnp.where(
+        jax.random.bernoulli(k_mask, 0.7, raw_targets.shape), raw_targets, -1
+    )
+    targets = targets.at[0, 0, :].set(-1).at[1, 2, :4].set(1002)
+
+    def run_op(a, e, *, use_pallas: bool, opt_l: bool, metrics: bool = False):
+      return binary_cross_entropy_ops.cut_binary_cross_entropy(
+          a,
+          e,
+          targets,
+          block_v=256,
+          block_n=128,
+          return_metrics=metrics,
+          use_pallas=use_pallas,
+          optimize_large_l=opt_l,
+      )
+
+    ref_outs = jax.jit(
+        lambda: run_op(
+            activations, embeddings, use_pallas=False, opt_l=False, metrics=True
+        )
+    )()
+    jax_opt = jax.jit(
+        lambda: run_op(
+            activations, embeddings, use_pallas=False, opt_l=True, metrics=True
+        )
+    )()
+    pallas_noopt = jax.jit(
+        lambda: run_op(
+            activations, embeddings, use_pallas=True, opt_l=False, metrics=True
+        )
+    )()
+    v2_outs = jax.jit(
+        lambda: run_op(
+            activations, embeddings, use_pallas=True, opt_l=True, metrics=True
+        )
+    )()
+    for lhs, rhs in ((pallas_noopt, ref_outs), (v2_outs, jax_opt)):
+      for got, exp in zip(lhs, rhs):
+        np.testing.assert_allclose(got, exp, atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(v2_outs[0], ref_outs[0], atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(v2_outs[1], ref_outs[1], atol=2.0, rtol=1e-3)
+
+    grad_fn = lambda pallas, opt: jax.jit(
+        jax.grad(
+            lambda a, e: run_op(a, e, use_pallas=pallas, opt_l=opt),
+            argnums=(0, 1),
+        )
+    )(activations, embeddings)
+    ref_grads = grad_fn(False, False)
+    v2_grads = grad_fn(True, True)
+    for got, exp in zip(v2_grads, ref_grads):
+      np.testing.assert_allclose(got, exp, atol=1e-5, rtol=1e-5)
 
 
 if __name__ == '__main__':
