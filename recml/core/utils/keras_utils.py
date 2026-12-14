@@ -1075,11 +1075,15 @@ def _prepare_v3_restore(
     if key in (NON_TRAINABLE_VARIABLES_KEY, OPTIMIZER_VARIABLES_KEY):
       if model is None:
         raise ValueError(f"Model must be provided to restore key {key}.")
-      target_paths = (
+      model_paths = (
           [v.path for v in model.non_trainable_variables]
           if key == NON_TRAINABLE_VARIABLES_KEY
           else [v.path for v in model.optimizer.variables]
       )
+      # Keep model order, but only the paths being restored: they are all
+      # model paths unless `restore_keras_checkpoint` got
+      # `new_variable_pattern`, which leaves new variables out.
+      target_paths = [p for p in model_paths if p in abstract_state[key]]
       source_paths = (
           non_trainable_paths
           if key == NON_TRAINABLE_VARIABLES_KEY
@@ -1341,6 +1345,29 @@ def _restore_v2_weights(
     var._value = restored_var  # pylint: disable=protected-access
 
 
+def _split_new_variables(
+    variables: Sequence[keras.Variable], new_variable_pattern: str | None
+) -> tuple[list[keras.Variable], list[keras.Variable]]:
+  """Splits `variables` into (in the checkpoint, new) by `new_variable_pattern`.
+
+  Example: with `new_variable_pattern="new_head"`, the variable
+  `model/new_head/kernel` is new and `model/body/kernel` is in the checkpoint.
+
+  Args:
+    variables: The model variables, in model order.
+    new_variable_pattern: A regex searched in each variable path, or None.
+
+  Returns:
+    The variables to restore, in model order, and the new variables.
+  """
+  if new_variable_pattern is None:
+    return list(variables), []
+  pattern = re.compile(new_variable_pattern)
+  in_checkpoint = [v for v in variables if not pattern.search(v.path)]
+  new = [v for v in variables if pattern.search(v.path)]
+  return in_checkpoint, new
+
+
 def restore_keras_checkpoint(
     checkpoint_dir: str,
     *,
@@ -1351,6 +1378,7 @@ def restore_keras_checkpoint(
     restore_model_epoch: bool = False,
     restore_iterations: bool = True,
     allow_legacy_v2: bool = False,
+    new_variable_pattern: str | None = None,
 ) -> keras.Model:
   """Restores a Keras 3 Jax backend model from an Orbax checkpoint.
 
@@ -1385,6 +1413,14 @@ def restore_keras_checkpoint(
     allow_legacy_v2: Whether to allow restoring legacy V2 flat-list checkpoints
       programmatically (e.g. during V2-to-V3 checkpoint migration) without
       requiring `--allow_legacy_v2_checkpoints`. Defaults to False.
+    new_variable_pattern: A regex for the paths of the variables that `model`
+      has and the checkpoint does not, e.g. `"new_head"` to warm start a model
+      with an extra head from a checkpoint of the model without it. These
+      variables keep their initial values; all other variables are restored.
+      In V2 checkpoints, which store variables by index, the other variables
+      must keep the model order of the checkpoint. Requires `model` and
+      `restore_optimizer_vars=False`. Defaults to None, which restores all
+      variables.
 
   Returns:
     A Keras model with the weights restored from the checkpoint. If the model
@@ -1398,6 +1434,8 @@ def restore_keras_checkpoint(
       `LegacyV2CheckpointError`) if the checkpoint is in legacy Orbax V2 format
       and neither `allow_legacy_v2=True` nor `--allow_legacy_v2_checkpoints` is
       set.
+    ValueError: If `new_variable_pattern` is set without `model`, with
+      `restore_optimizer_vars`, or matches no model variable.
     FileNotFoundError: If no checkpoints are found in the checkpoint directory.
   """
 
@@ -1409,6 +1447,14 @@ def restore_keras_checkpoint(
     raise ValueError(
         "To use `restore_keras_checkpoint` with `restore_optimizer_vars` set to"
         " True, a model must be provided."
+    )
+  if new_variable_pattern is not None and (
+      model is None or restore_optimizer_vars
+  ):
+    raise ValueError(
+        "`new_variable_pattern` requires a `model` and"
+        " `restore_optimizer_vars=False`: the checkpoint has no optimizer"
+        " variables for the new variables."
     )
 
   checkpoint_path, epoch = resolve_orbax_checkpoint_path(checkpoint_dir, epoch)
@@ -1454,13 +1500,30 @@ def restore_keras_checkpoint(
 
   _assert_all_layers_built(model)
 
+  trainable_variables, new_trainable_variables = _split_new_variables(
+      model.trainable_variables, new_variable_pattern
+  )
+  non_trainable_variables, new_non_trainable_variables = _split_new_variables(
+      model.non_trainable_variables, new_variable_pattern
+  )
+  if new_variable_pattern is not None:
+    new_paths = [
+        v.path for v in new_trainable_variables + new_non_trainable_variables
+    ]
+    if not new_paths:
+      raise ValueError(
+          f"`new_variable_pattern={new_variable_pattern!r}` matches no model"
+          " variable."
+      )
+    logging.info("Keeping the initial values of new variables: %s", new_paths)
+
   if is_v3:
     variables = {
         TRAINABLE_VARIABLES_KEY: _variables_to_path_dict(
-            model.trainable_variables, TRAINABLE_VARIABLES_KEY
+            trainable_variables, TRAINABLE_VARIABLES_KEY
         ),
         NON_TRAINABLE_VARIABLES_KEY: _variables_to_path_dict(
-            model.non_trainable_variables, NON_TRAINABLE_VARIABLES_KEY
+            non_trainable_variables, NON_TRAINABLE_VARIABLES_KEY
         ),
     }
     if restore_optimizer_vars:
@@ -1475,8 +1538,8 @@ def restore_keras_checkpoint(
       )
   else:
     variables = {
-        TRAINABLE_VARIABLES_KEY: model.trainable_variables,
-        NON_TRAINABLE_VARIABLES_KEY: model.non_trainable_variables,
+        TRAINABLE_VARIABLES_KEY: trainable_variables,
+        NON_TRAINABLE_VARIABLES_KEY: non_trainable_variables,
     }
     if restore_optimizer_vars:
       if not model.optimizer.built:

@@ -367,6 +367,87 @@ class KerasUtilsTest(parameterized.TestCase):
     )
     np.testing.assert_allclose(preds, preds_after_restoration)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="v3",
+          manager_class=keras_utils.KerasOrbaxCheckpointManagerV3,
+          checkpoint_version=keras_utils.CheckpointVersion.V3,
+          allow_legacy_v2_checkpoints=False,
+      ),
+      dict(
+          testcase_name="legacy_v2",
+          manager_class=keras_utils.KerasOrbaxCheckpointManagerV2,
+          checkpoint_version=keras_utils.CheckpointVersion.V2,
+          allow_legacy_v2_checkpoints=True,
+      ),
+  )
+  def test_resume_training_launcher_keeps_new_variables_at_init(
+      self, manager_class, checkpoint_version, allow_legacy_v2_checkpoints
+  ):
+    """Warm starts a model with a new head from a checkpoint without it."""
+
+    def make_model(with_new_head: bool) -> keras.Model:
+      layers = [keras.layers.Dense(3, name="body")]
+      if with_new_head:
+        # The norm layer adds new non-trainable variables (moving statistics).
+        layers.append(
+            keras.layers.Dense(2, kernel_initializer="ones", name="new_head")
+        )
+        layers.append(keras.layers.BatchNormalization(name="new_head_norm"))
+      model = keras.Sequential(layers, name="model")
+      model.build((2, 4))
+      model.compile(optimizer=keras.optimizers.Adam(0.01), loss="mse")
+      model.optimizer.build(model.trainable_variables)
+      return model
+
+    with flagsaver.flagsaver(
+        allow_legacy_v2_checkpoints=allow_legacy_v2_checkpoints
+    ):
+      source = make_model(with_new_head=False)
+      source.layers[0].kernel.assign(np.full((4, 3), 0.7, dtype=np.float32))
+      checkpoint_dir = self.create_tempdir().full_path
+      checkpoint_manager = manager_class(checkpoint_dir)
+      checkpoint_manager.save_model_variables(source, epoch=1)
+      checkpoint_manager.close()
+
+      target = make_model(with_new_head=True)
+      launcher = keras_utils.ResumeTrainingLauncher(
+          model_dir=checkpoint_dir,
+          restore_optimizer_vars=False,
+          restore_steps=False,
+          restore_iterations=False,
+          checkpoint_version=checkpoint_version,
+          new_variable_pattern="new_head",
+      )
+      launcher.resume_training(
+          target, tf.data.Dataset.from_tensors(np.zeros((2, 4), np.float32))
+      )
+
+      body, new_head, new_head_norm = target.layers
+      np.testing.assert_array_equal(
+          body.kernel.value, np.full((4, 3), 0.7, dtype=np.float32)
+      )
+      np.testing.assert_array_equal(
+          body.bias.value, source.layers[0].bias.value
+      )
+      np.testing.assert_array_equal(new_head.kernel.value, np.ones((3, 2)))
+      np.testing.assert_array_equal(new_head.bias.value, np.zeros((2,)))
+      np.testing.assert_array_equal(
+          new_head_norm.moving_variance.value, np.ones((2,))
+      )
+
+      with self.assertRaisesRegex(ValueError, "matches no model variable"):
+        keras_utils.restore_keras_checkpoint(
+            checkpoint_dir, model=target, new_variable_pattern="no_such_layer"
+        )
+      with self.assertRaisesRegex(ValueError, "restore_optimizer_vars=False"):
+        keras_utils.restore_keras_checkpoint(
+            checkpoint_dir,
+            model=target,
+            restore_optimizer_vars=True,
+            new_variable_pattern="new_head",
+        )
+
   def test_restore_keras_checkpoint_v3(self):
     dummy_inputs = _create_dummy_inputs()
     bert_pretrainer = _create_model(jax.tree.map(jnp.shape, dummy_inputs))
