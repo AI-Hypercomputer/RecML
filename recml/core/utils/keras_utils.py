@@ -53,12 +53,10 @@ ORBAX_CHECKPOINT_DEFAULT_KEY = "default"
 
 ALLOW_LEGACY_V2_CHECKPOINTS = flags.DEFINE_bool(
     "allow_legacy_v2_checkpoints",
-    # Default True while remaining V2 assets and writers migrate; flip to False
-    # before full V2 removal.
-    True,
+    False,
     "Allows loading deprecated legacy Orbax V2 flat-list checkpoints when True."
-    " Set --noallow_legacy_v2_checkpoints to enforce hard errors ahead of V2"
-    " removal.",
+    " Defaults to False (hard error ahead of V2 removal); pass"
+    " --allow_legacy_v2_checkpoints as a temporary emergency bypass.",
 )
 
 

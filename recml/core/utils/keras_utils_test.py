@@ -2355,17 +2355,15 @@ class KerasOrbaxCheckpointUtilsTest(absltest.TestCase):
     target.build((1, 1))
     target.optimizer.build(target.trainable_variables)
 
-    with (
-        flagsaver.flagsaver(allow_legacy_v2_checkpoints=False),
-        self.assertRaisesRegex(
-            keras_utils.LegacyV2CheckpointError,
-            "allow_legacy_v2_checkpoints.*allow_legacy_v2=True",
-        ),
+    # Legacy V2 restores are rejected by default without the bypass flag.
+    self.assertFalse(keras_utils.is_legacy_v2_checkpoints_allowed())
+    with self.assertRaisesRegex(
+        keras_utils.LegacyV2CheckpointError,
+        "allow_legacy_v2_checkpoints.*allow_legacy_v2=True",
     ):
       keras_utils.restore_keras_checkpoint(v2_dir, model=target, epoch=1)
 
     with (
-        flagsaver.flagsaver(allow_legacy_v2_checkpoints=False),
         mock.patch.object(
             keras.utils, "deserialize_keras_object", autospec=True
         ) as mock_deserialize,
@@ -2377,25 +2375,23 @@ class KerasOrbaxCheckpointUtilsTest(absltest.TestCase):
       keras_utils.restore_keras_checkpoint(v2_dir, model=None, epoch=1)
     mock_deserialize.assert_not_called()
 
-    with (
-        flagsaver.flagsaver(allow_legacy_v2_checkpoints=False),
-        mock.patch.object(
-            keras_utils.flags.FlagValues,
-            "is_parsed",
-            autospec=True,
-            return_value=False,
-        ),
+    with mock.patch.object(
+        keras_utils.flags.FlagValues,
+        "is_parsed",
+        autospec=True,
+        return_value=False,
     ):
       self.assertFalse(keras_utils.is_legacy_v2_checkpoints_allowed())
       with self.assertRaisesRegex(
           keras_utils.LegacyV2CheckpointError, "allow_legacy_v2_checkpoints"
       ):
         keras_utils.restore_keras_checkpoint(v2_dir, model=target, epoch=1)
+      with flagsaver.flagsaver(allow_legacy_v2_checkpoints=True):
+        self.assertTrue(keras_utils.is_legacy_v2_checkpoints_allowed())
 
-    with flagsaver.flagsaver(allow_legacy_v2_checkpoints=False):
-      keras_utils.restore_keras_checkpoint(
-          v2_dir, model=target, epoch=1, allow_legacy_v2=True
-      )
+    keras_utils.restore_keras_checkpoint(
+        v2_dir, model=target, epoch=1, allow_legacy_v2=True
+    )
     np.testing.assert_allclose(
         target.layers[0].kernel.numpy(), np.array([[3.5]], dtype=np.float32)
     )
