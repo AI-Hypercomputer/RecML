@@ -688,17 +688,25 @@ class KerasTrainer(core.Trainer[KerasTask]):
     checkpoint_version = self._checkpoint_version
 
     class _RestoreCallback(keras.callbacks.Callback):
-      """Callback for restoring the model from the latest checkpoint."""
+      """Restores the model once on first success, then acts as a no-op.
+
+      Keep the class name, `_checkpoint_dir`, and `_epoch` intact for
+      callbacks inspecting preceding `CallbackList` entries on each suite.
+      """
 
       def __init__(
           self,
           checkpoint_dir: str,
           epoch: int,
       ):
+        super().__init__()
         self._checkpoint_dir = checkpoint_dir
         self._epoch = epoch
+        self._restored = False
 
       def on_test_begin(self, logs: Mapping[str, Any] | None = None):
+        if self._restored:
+          return
         if checkpoint_version == keras_utils.CheckpointVersion.V1:
           keras_utils.restore_keras_model(
               model, self._checkpoint_dir, step=self._epoch
@@ -720,6 +728,7 @@ class KerasTrainer(core.Trainer[KerasTask]):
           raise ValueError(
               f"Unsupported checkpoint version: {checkpoint_version}"
           )
+        self._restored = True
 
     history = None
     for epoch in ocp.checkpoint_utils.checkpoints_iterator(
@@ -729,17 +738,16 @@ class KerasTrainer(core.Trainer[KerasTask]):
     ):
       restore_callback = _RestoreCallback(self._checkpoint_dir, epoch)
       try:
-        for i, (
+        for (
             suite_name,
             suite_dataset,
             suite_callbacks,
             suite_tb_cbk,
-        ) in enumerate(eval_suites):
-          # Restore the checkpoint once, before the first suite.
-          if i == 0:
-            callbacks = [restore_callback, *suite_callbacks]
-          else:
-            callbacks = suite_callbacks
+        ) in eval_suites:
+          # Keep `restore_callback` before `suite_callbacks` as a no-op on later
+          # suites so callbacks inspecting preceding entries in `CallbackList`
+          # still see `_RestoreCallback` with `_checkpoint_dir` and `_epoch`.
+          callbacks = [restore_callback, *suite_callbacks]
           logging.info(
               "eval (%s) | epoch: % 6d | %s", suite_name, epoch, steps_msg
           )

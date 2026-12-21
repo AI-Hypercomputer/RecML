@@ -87,6 +87,49 @@ class _InitialEpochCallback(keras.callbacks.Callback):
     self.initial_epochs.append(self.model._initial_epoch)  # pylint: disable=protected-access
 
 
+def _fake_restore_missing_first_epoch(
+    checkpoint_dir: str,
+    *,
+    model: keras.Model,
+    epoch: int,
+    restore_model_epoch: bool = False,
+    **_: Any,
+) -> keras.Model:
+  """Simulates a missing checkpoint at epoch 1 and succeeds thereafter."""
+  del checkpoint_dir
+  if epoch == 1:
+    raise FileNotFoundError("missing")
+  if restore_model_epoch:
+    model._initial_epoch = epoch + 1  # pylint: disable=protected-access
+  return model
+
+
+def _create_multiplex_eval_trainer(
+    *,
+    model_dir: str,
+    eval_names: tuple[str, ...],
+    eval_callbacks: tuple[keras.callbacks.Callback, ...] = (),
+) -> keras_trainer.KerasTrainer:
+  """Creates a `KerasTrainer` configured for multiplexed continuous eval."""
+  eval_trainer = keras_trainer.KerasTrainer(
+      distribution=keras.distribution.DataParallel(),
+      steps_per_eval=1,
+      steps_per_loop=2,
+      model_dir=model_dir,
+      checkpoint_version="v3",
+      continuous_eval_timeout=1,
+      eval_callbacks=eval_callbacks,
+  )
+  eval_trainer.set_job_info(
+      core.JobInfo(
+          eval_names[0],
+          core.Trainer.Mode.CONTINUOUS_EVAL,
+          eval_names=eval_names,
+      ).to_string()
+  )
+  return eval_trainer
+
+
 class _PyFuncKerasTask(_KerasTask):
   """Task using an infinite `tf.data` pipeline with `tf.numpy_function`."""
 
@@ -507,6 +550,197 @@ class KerasTrainerTest(parameterized.TestCase):
         core.Trainer.Mode.CONTINUOUS_EVAL,
     )
     self.assertEqual(counting_cbk.test_begin_count, 3)
+
+  def test_continuous_eval_multiplex_keeps_noop_restore_on_later_suites(
+      self,
+  ) -> None:
+    if keras.backend.backend() != "jax":
+      self.skipTest("`continuous_eval` is only supported on the Jax backend.")
+
+    model_dir = self.create_tempdir().full_path
+    checkpoint_dir = os.path.join(model_dir, core.CHECKPOINT_DIR)
+    train_trainer = keras_trainer.KerasTrainer(
+        distribution=keras.distribution.DataParallel(),
+        train_steps=4,
+        steps_per_eval=1,
+        steps_per_loop=2,
+        model_dir=model_dir,
+        checkpoint_version="v3",
+    )
+    core.run_experiment(
+        core.Experiment(_KerasTask(), train_trainer), core.Trainer.Mode.TRAIN
+    )
+    keras.backend.clear_session()
+    initial_epoch_callback = _InitialEpochCallback()
+    eval_trainer = _create_multiplex_eval_trainer(
+        model_dir=model_dir,
+        eval_names=("validation", "eval_suite_a"),
+        eval_callbacks=(initial_epoch_callback,),
+    )
+
+    seen_models: list[keras.Model] = []
+    seen_callback_lists: list[list[Any]] = []
+    original_evaluate = keras.Model.evaluate
+
+    def _recording_evaluate(
+        model_self: keras.Model, *args: Any, **kwargs: Any
+    ) -> Any:
+      seen_models.append(model_self)
+      seen_callback_lists.append(list(kwargs["callbacks"]))
+      return original_evaluate(model_self, *args, **kwargs)
+
+    with (
+        mock.patch.object(
+            keras_trainer.ocp.checkpoint_utils,
+            "checkpoints_iterator",
+            autospec=True,
+            return_value=iter((1, 2)),
+        ),
+        mock.patch.object(
+            keras_utils,
+            "restore_keras_checkpoint",
+            wraps=keras_utils.restore_keras_checkpoint,
+        ) as mock_restore,
+        mock.patch.object(
+            keras.Model,
+            "evaluate",
+            autospec=True,
+            side_effect=_recording_evaluate,
+        ),
+    ):
+      core.run_experiment(
+          core.Experiment(_KerasTask(), eval_trainer),
+          core.Trainer.Mode.CONTINUOUS_EVAL,
+      )
+
+    restore_counts = [
+        sum(
+            type(callback).__name__ == "_RestoreCallback"
+            for callback in callbacks
+        )
+        for callbacks in seen_callback_lists
+    ]
+    self.assertEqual(restore_counts, [1, 1, 1, 1])
+    seen_callbacks = [callbacks[0] for callbacks in seen_callback_lists]
+    first_names = [type(callback).__name__ for callback in seen_callbacks]
+    self.assertEqual(first_names, ["_RestoreCallback"] * 4)
+    has_epoch_callback = [
+        initial_epoch_callback in callbacks[1:]
+        for callbacks in seen_callback_lists
+    ]
+    self.assertEqual(has_epoch_callback, [True] * 4)
+    seen_targets = [
+        # pylint: disable-next=protected-access
+        (callback._checkpoint_dir, callback._epoch)
+        for callback in seen_callbacks
+    ]
+    expected = [
+        (checkpoint_dir, 1),
+        (checkpoint_dir, 1),
+        (checkpoint_dir, 2),
+        (checkpoint_dir, 2),
+    ]
+    self.assertEqual(seen_targets, expected)
+    self.assertIs(seen_callbacks[0], seen_callbacks[1])
+    self.assertIs(seen_callbacks[2], seen_callbacks[3])
+    self.assertIsNot(seen_callbacks[0], seen_callbacks[2])
+    eval_model = seen_models[0]
+    same_model = [model is eval_model for model in seen_models]
+    self.assertEqual(same_model, [True] * 4)
+    self.assertEqual(initial_epoch_callback.initial_epochs, [2, 2, 3, 3])
+    call_1 = mock.call(
+        checkpoint_dir, model=eval_model, epoch=1, restore_model_epoch=True
+    )
+    call_2 = mock.call(
+        checkpoint_dir, model=eval_model, epoch=2, restore_model_epoch=True
+    )
+    self.assertEqual(mock_restore.call_args_list, [call_1, call_2])
+    self.assertEqual(
+        # pylint: disable-next=protected-access
+        [callback._restored for callback in seen_callbacks],
+        [True] * 4,
+    )
+
+  def test_continuous_eval_multiplex_restore_failure_skips_epoch_and_resets(
+      self,
+  ) -> None:
+    if keras.backend.backend() != "jax":
+      self.skipTest("`continuous_eval` is only supported on the Jax backend.")
+
+    model_dir = self.create_tempdir().full_path
+    checkpoint_dir = os.path.join(model_dir, core.CHECKPOINT_DIR)
+    initial_epoch_callback = _InitialEpochCallback()
+    eval_trainer = _create_multiplex_eval_trainer(
+        model_dir=model_dir,
+        eval_names=("validation", "eval_suite_a"),
+        eval_callbacks=(initial_epoch_callback,),
+    )
+
+    seen_models: list[keras.Model] = []
+    seen_callbacks: list[Any] = []
+    original_evaluate = keras.Model.evaluate
+
+    def _recording_evaluate(
+        model_self: keras.Model, *args: Any, **kwargs: Any
+    ) -> Any:
+      seen_models.append(model_self)
+      seen_callbacks.append(kwargs["callbacks"][0])
+      return original_evaluate(model_self, *args, **kwargs)
+
+    with (
+        mock.patch.object(
+            keras_trainer.ocp.checkpoint_utils,
+            "checkpoints_iterator",
+            autospec=True,
+            return_value=iter((1, 2)),
+        ),
+        mock.patch.object(
+            keras_utils,
+            "restore_keras_checkpoint",
+            autospec=True,
+            side_effect=_fake_restore_missing_first_epoch,
+        ) as mock_restore,
+        mock.patch.object(
+            keras.Model,
+            "evaluate",
+            autospec=True,
+            side_effect=_recording_evaluate,
+        ),
+    ):
+      core.run_experiment(
+          core.Experiment(_KerasTask(), eval_trainer),
+          core.Trainer.Mode.CONTINUOUS_EVAL,
+      )
+
+    self.assertLen(seen_callbacks, 3)
+    self.assertEqual(
+        [type(callback).__name__ for callback in seen_callbacks],
+        ["_RestoreCallback"] * 3,
+    )
+    # pylint: disable=protected-access
+    restore_targets = [
+        (callback._checkpoint_dir, callback._epoch)
+        for callback in seen_callbacks
+    ]
+    self.assertEqual(
+        restore_targets,
+        [(checkpoint_dir, 1), (checkpoint_dir, 2), (checkpoint_dir, 2)],
+    )
+    self.assertIs(seen_callbacks[0]._restored, False)
+    self.assertIsNot(seen_callbacks[0], seen_callbacks[1])
+    self.assertIs(seen_callbacks[1], seen_callbacks[2])
+    self.assertIs(seen_callbacks[1]._restored, True)
+    # pylint: enable=protected-access
+    self.assertEqual(initial_epoch_callback.initial_epochs, [3, 3])
+    eval_model = seen_models[0]
+    self.assertEqual([model is eval_model for model in seen_models], [True] * 3)
+    call_1 = mock.call(
+        checkpoint_dir, model=eval_model, epoch=1, restore_model_epoch=True
+    )
+    call_2 = mock.call(
+        checkpoint_dir, model=eval_model, epoch=2, restore_model_epoch=True
+    )
+    self.assertEqual(mock_restore.call_args_list, [call_1, call_2])
 
   def test_eval_rejects_job_info_eval_names(self):
     trainer = keras_trainer.KerasTrainer(
