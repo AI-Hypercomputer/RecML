@@ -13,7 +13,7 @@
 # limitations under the License.
 """Tests for confusion metrics."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from absl.testing import absltest
@@ -22,6 +22,94 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from recml.core.metrics import confusion_metrics
+
+
+_JIT_ESTIMATE_BATCHED = jax.jit(
+    confusion_metrics.estimate_confusion_matrix_batched,
+    static_argnames=('threshold_batch_size', 'compact_chunk_size'),
+)
+_COMPACT_PREDS = np.array(
+    [
+        [
+            [0.9, 0.6, 0.4, 0.1],
+            [np.nan, np.inf, -np.inf, 0.9],
+            [0.2, 0.8, 0.5, 0.9],
+        ],
+        [
+            [0.7, 0.3, 0.1, 0.8],
+            [0.4, 0.2, 0.9, 0.6],
+            [0.8, 0.4, 0.7, 0.2],
+        ],
+    ],
+    dtype=np.float32,
+)
+_COMPACT_LABELS = np.array(
+    [
+        [[1, 0, 1, 0], [0, 1, 0, 0], [0, 1, 1, 0]],
+        [[1, 0, 0, 1], [0, 0, 0, 0], [1, 1, 1, 0]],
+    ],
+    dtype=np.float32,
+)
+_COMPACT_SPARSE_IDS = np.array(
+    [
+        [[0, 2, 0], [1, 9, -1], [1, 2, 2]],
+        [[0, 3, -1], [-1, 4, -1], [0, 1, 2]],
+    ],
+    dtype=np.int32,
+)
+_COMPACT_THRESHOLDS = (0.15, 0.35, 0.55, 0.75, 0.95)
+_COMPACT_ROW0_TAIL_WEIGHTS = (
+    (1.0, 0.0, 0.0, 0.0, -0.5, 0.0),
+    (2.0, 0.0, 1.0, 0.0, 0.0, 0.0),
+)
+_COMPACT_NAN_INF_WEIGHTS = (
+    (np.inf, 0.0, 0.0, 0.0, 1.0, 0.0),
+    (1.0, 0.0, np.nan, 0.0, 0.0, 0.0),
+    (1.0, 0.0, 0.0, 0.0, 2.0, 0.0),
+)
+_COMPACT_WEIGHT_CASES = (
+    ('row0_tail', _COMPACT_ROW0_TAIL_WEIGHTS, 2, 0.0),
+    (
+        'non_div_trailing',
+        ((0.0, 0.0, 0.0, 0.0, 0.0, 1.5), (0.0, 0.0, 0.0, 0.0, 0.0, -0.5)),
+        4,
+        0.0,
+    ),
+    (
+        'exact_multiple',
+        ((0.0, 1.0, 0.0, 0.0, 0.0, 2.0), (0.0, 0.0, 0.0, 0.0, 0.0, -1.0)),
+        2,
+        0.0,
+    ),
+    ('all_valid', ((0.1, 0.3, 0.7) * 2, (0.2, 0.6, 0.9) * 2), 4, 1e-6),
+    ('all_zero', ((-0.0, 0.0, 0.0, 0.0, 0.0, 0.0), (0.0,) * 6), 2, 0.0),
+    ('nan_inf', _COMPACT_NAN_INF_WEIGHTS, 2, 0.0),
+)
+_COMPACT_TARGET_MODES = (
+    dict(testcase_name='dense', labels=_COMPACT_LABELS, sparse_indices=None),
+    dict(
+        testcase_name='sparse',
+        labels=np.zeros_like(_COMPACT_LABELS),
+        sparse_indices=_COMPACT_SPARSE_IDS,
+    ),
+)
+
+
+def _compact_parity_cases() -> list[dict[str, Any]]:
+  cases = []
+  for case_name, weights, chunk_size, rtol in _COMPACT_WEIGHT_CASES:
+    for mode in _COMPACT_TARGET_MODES:
+      cases.append(
+          dict(
+              testcase_name=f"{case_name}_{mode['testcase_name']}",
+              weights=weights,
+              chunk_size=chunk_size,
+              rtol=rtol,
+              labels=mode['labels'],
+              sparse_indices=mode['sparse_indices'],
+          )
+      )
+  return cases
 
 
 class ConfusionMetricsTest(parameterized.TestCase):
@@ -1066,6 +1154,153 @@ class ConfusionMetricsTest(parameterized.TestCase):
           thresholds,
           sparse_positive_indices=sparse_positive_indices,
           threshold_batch_size=threshold_batch_size,
+      )
+
+  def _assert_confusion_close(
+      self,
+      got: tuple[jax.Array, ...],
+      want: tuple[jax.Array | np.ndarray, ...],
+      rtol: float = 0.0,
+  ) -> None:
+    for got_arr, want_arr in zip(got, want, strict=True):
+      self.assertEqual(got_arr.shape, want_arr.shape)
+      self.assertEqual(got_arr.dtype, jnp.float32)
+      np.testing.assert_allclose(got_arr, want_arr, rtol=rtol, equal_nan=True)
+
+  def _run_compact(
+      self,
+      weights: Sequence[Sequence[float]] | np.ndarray,
+      labels: np.ndarray = _COMPACT_LABELS,
+      sparse_indices: np.ndarray | None = None,
+      *,
+      chunk_size: int | None,
+      fn: Callable[..., tuple[jax.Array, ...]] = _JIT_ESTIMATE_BATCHED,
+  ) -> tuple[jax.Array, ...]:
+    """Calls `fn` on the shared (2, 3, 4) compact fixture (batch size 2)."""
+    weights_batch = np.asarray(weights, dtype=np.float32).reshape(-1, 2, 3)
+    return fn(
+        _COMPACT_PREDS,
+        labels,
+        weights_batch,
+        _COMPACT_THRESHOLDS,
+        sparse_positive_indices=sparse_indices,
+        threshold_batch_size=2,
+        compact_chunk_size=chunk_size,
+    )
+
+  @parameterized.named_parameters(*_compact_parity_cases())
+  def test_estimate_confusion_matrix_batched_compact_parity(
+      self,
+      weights: Sequence[Sequence[float]],
+      chunk_size: int,
+      rtol: float,
+      labels: np.ndarray,
+      sparse_indices: np.ndarray | None,
+  ) -> None:
+    got = self._run_compact(
+        weights, labels, sparse_indices, chunk_size=chunk_size
+    )
+    expected = self._run_compact(
+        weights, labels, sparse_indices, chunk_size=None
+    )
+    self._assert_confusion_close(got, expected, rtol=rtol)
+
+  def test_estimate_confusion_matrix_batched_compact_literals(self) -> None:
+    # row0_tail: slice 0 = row0 - 0.5 * row4; slice 1 = 2 * row0 + row2.
+    row0_out = self._run_compact(_COMPACT_ROW0_TAIL_WEIGHTS, chunk_size=2)
+    self._assert_confusion_close(
+        row0_out,
+        (
+            np.array(
+                [[2.0, 2.0, 1.0, 1.0, 0.0], [6.0, 6.0, 3.0, 3.0, 0.0]],
+                dtype=np.float32,
+            ),
+            np.array(
+                [[1.0, 0.5, 0.0, 0.5, 0.0], [2.0, 3.0, 3.0, 5.0, 6.0]],
+                dtype=np.float32,
+            ),
+            np.array(
+                [[-1.0, -0.5, 0.0, -0.5, 0.0], [4.0, 3.0, 3.0, 1.0, 0.0]],
+                dtype=np.float32,
+            ),
+            np.array(
+                [[0.0, 0.0, 1.0, 1.0, 2.0], [0.0, 0.0, 3.0, 3.0, 6.0]],
+                dtype=np.float32,
+            ),
+        ),
+    )
+
+    # nan_inf: slice 0 = inf * row0 + row4 (row0 counts are (2,1,1,0),
+    # (2,1,1,0), (1,1,1,1), (1,2,0,1), (0,2,0,2)); slice 1 has nan weight on
+    # row2; slice 2 = row0 + 2 * row4 stays finite.
+    nan_inf_out = self._run_compact(_COMPACT_NAN_INF_WEIGHTS, chunk_size=2)
+    expected_slice0 = (
+        np.array([np.inf, np.inf, np.inf, np.inf, np.nan], dtype=np.float32),
+        np.array([np.inf, np.inf, np.inf, np.inf, np.inf], dtype=np.float32),
+        np.array([np.inf, np.inf, np.inf, np.nan, np.nan], dtype=np.float32),
+        np.array([np.nan, np.nan, np.inf, np.inf, np.inf], dtype=np.float32),
+    )
+    expected_slice2 = (
+        np.array([2.0, 2.0, 1.0, 1.0, 0.0], dtype=np.float32),
+        np.array([1.0, 3.0, 5.0, 8.0, 10.0], dtype=np.float32),
+        np.array([9.0, 7.0, 5.0, 2.0, 0.0], dtype=np.float32),
+        np.array([0.0, 0.0, 1.0, 1.0, 2.0], dtype=np.float32),
+    )
+    self._assert_confusion_close(
+        tuple(output[0] for output in nan_inf_out), expected_slice0
+    )
+    for output in nan_inf_out:
+      self.assertTrue(
+          bool(np.all(np.isnan(output[1]))), msg=f'slice 1={output[1]}'
+      )
+    self._assert_confusion_close(
+        tuple(output[2] for output in nan_inf_out), expected_slice2
+    )
+
+  def test_estimate_confusion_matrix_batched_compact_x64_carry_dtypes(
+      self,
+  ) -> None:
+    with jax.enable_x64(True):
+      preds = np.full((6, 4), 0.7, dtype=np.float64)
+      labels = np.ones((6, 4), dtype=np.float64)
+      weights = np.array([[1.0, 0.0, 0.0, 0.0, 2.0, 0.0]], dtype=np.float64)
+      outputs = _JIT_ESTIMATE_BATCHED(
+          preds,
+          labels,
+          weights,
+          (0.2, 0.5, 0.8),
+          threshold_batch_size=2,
+          compact_chunk_size=2,
+      )
+    for output in outputs:
+      self.assertEqual(output.dtype, jnp.float32)
+    np.testing.assert_array_equal(
+        outputs[0], np.array([[12.0, 12.0, 0.0]], dtype=np.float32)
+    )
+
+  @parameterized.named_parameters(
+      dict(testcase_name='zero', invalid_chunk_size=0),
+      dict(testcase_name='neg', invalid_chunk_size=-1),
+      dict(testcase_name='true', invalid_chunk_size=True),
+      dict(testcase_name='float', invalid_chunk_size=1.5),
+      dict(testcase_name='nan', invalid_chunk_size=float('nan')),
+      dict(testcase_name='pos_inf', invalid_chunk_size=float('inf')),
+      dict(testcase_name='neg_inf', invalid_chunk_size=float('-inf')),
+      dict(testcase_name='np_int32', invalid_chunk_size=np.int32(2)),
+  )
+  def test_estimate_confusion_matrix_batched_compact_invalid(
+      self, invalid_chunk_size: Any
+  ) -> None:
+    zeros = np.zeros((4, 4), dtype=np.float32)
+    with self.assertRaisesRegex(
+        ValueError, 'compact_chunk_size must be a positive integer'
+    ):
+      confusion_metrics.estimate_confusion_matrix_batched(
+          zeros,
+          zeros,
+          np.ones((1, 4), dtype=np.float32),
+          (0.5,),
+          compact_chunk_size=invalid_chunk_size,
       )
 
   @parameterized.named_parameters(
