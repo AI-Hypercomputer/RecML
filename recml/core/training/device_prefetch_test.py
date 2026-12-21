@@ -167,9 +167,18 @@ class ThreadedPrefetchTest(absltest.TestCase):
         seen_threads.append(threading.get_ident())
         yield x
 
-    wrapped_gen = jax_epoch_iterator._one_batch_ahead_iterator(
-        None, raw_source()
-    )
+    # Temporary compatibility branch across keras-team/keras#24562, which made
+    # _one_batch_ahead_iterator a @staticmethod; drop `else` once older Keras
+    # versions are no longer supported.
+    if isinstance(
+        inspect.getattr_static(jax_epoch_iterator, "_one_batch_ahead_iterator"),
+        staticmethod,
+    ):
+      wrapped_gen = jax_epoch_iterator._one_batch_ahead_iterator(raw_source())
+    else:
+      wrapped_gen = jax_epoch_iterator._one_batch_ahead_iterator(
+          None, raw_source()
+      )
     fn = device_prefetch.PrefetchingTrainFunction(
         lambda state, it: (next(it), state + 1), depth=2
     )
