@@ -109,6 +109,11 @@ def _naive_focal_bce(
   return loss, loss_per_target
 
 
+_sparse_focal = (
+    binary_focal_cross_entropy_ops.sparse_binary_focal_cross_entropy_from_logits
+)
+
+
 class BinaryFocalCrossEntropyOpsTest(parameterized.TestCase):
 
   def setUp(self):
@@ -1302,6 +1307,353 @@ class BinaryFocalCrossEntropyOpsTest(parameterized.TestCase):
           out_specs=P('dp'),
           check_vma=False,
       )(activations, targets)
+
+  @parameterized.named_parameters(
+      dict(testcase_name='unbalanced', expected=0.3947067),
+      dict(
+          testcase_name='balanced',
+          apply_class_balancing=True,
+          expected=0.2080711,
+      ),
+      dict(testcase_name='alpha_ignored', alpha=-5.0, expected=0.3947067),
+      dict(
+          testcase_name='ext_neg',
+          logits=[-20.0, 0.0],
+          targets=[0, 0, -1],
+          expected=8.145691,
+      ),
+      dict(
+          testcase_name='ext_pos',
+          logits=[20.0, 0.0],
+          targets=[-1],
+          expected=8.057836,
+      ),
+      dict(
+          testcase_name='neg_inf',
+          logits=[-np.inf, 0.0],
+          targets=[-1],
+          expected=0.0866434,
+      ),
+      dict(
+          testcase_name='pos_inf',
+          logits=[np.inf, 0.0],
+          targets=[0],
+          expected=0.0866434,
+      ),
+      dict(
+          testcase_name='gamma0_sat_eps',
+          logits=[-np.inf, 0.0],
+          targets=[-1],
+          gamma=0.0,
+          epsilon=1e-2,
+          expected=0.3515988,
+      ),
+  )
+  def test_sparse_focal_bce_from_logits_literal_oracle(
+      self,
+      expected: float,
+      logits: tuple[float, ...] | list[float] = (0.0, 2.0, -1.0, 1.0),
+      targets: tuple[int, ...] | list[int] = (-1, 2, 1, 1, 4),
+      apply_class_balancing: bool = False,
+      alpha: float = 0.25,
+      gamma: float = 2.0,
+      epsilon: float = 1e-7,
+  ) -> None:
+    loss = _sparse_focal(
+        jnp.asarray(logits, jnp.float32),
+        jnp.asarray(targets, jnp.int32),
+        gamma=gamma,
+        alpha=alpha,
+        apply_class_balancing=apply_class_balancing,
+        epsilon=epsilon,
+    )
+    self.assertEqual(loss.dtype, jnp.float32)
+    np.testing.assert_allclose(loss, expected, atol=1e-5, rtol=1e-5)
+
+  @parameterized.named_parameters(
+      dict(testcase_name='1d', shape=(8,), targets=[-1, 2, 2, 8, 9]),
+      dict(
+          testcase_name='3d',
+          shape=(2, 3, 8),
+          targets=(np.arange(18) % 10 - 1).reshape(2, 3, 3),
+      ),
+      dict(testcase_name='l0', shape=(2, 4), targets=[[], []]),
+      dict(
+          testcase_name='int8',
+          shape=(1, 300),
+          targets=[[127, -1, 127]],
+          targets_dtype=jnp.int8,
+      ),
+      dict(testcase_name='g0', gamma=0.0),
+      dict(testcase_name='g05', gamma=0.5),
+      dict(
+          testcase_name='bal',
+          gamma=np.int32(2),
+          apply_class_balancing=True,
+          alpha=np.float32(0.75),
+      ),
+      dict(
+          testcase_name='a0_g0',
+          gamma=0.0,
+          apply_class_balancing=True,
+          alpha=0.0,
+      ),
+      dict(testcase_name='a1', apply_class_balancing=True, alpha=1.0),
+      dict(
+          testcase_name='bf16',
+          shape=(1, 16),
+          targets=[[0, 5, -1]],
+          dtype=jnp.bfloat16,
+          tol=(5e-3, 5e-3),
+      ),
+  )
+  def test_sparse_focal_bce_from_logits_matches_keras(
+      self,
+      shape: tuple[int, ...] = (2, 4),
+      targets: object = ((0, 2), (1, -1)),
+      dtype: object = jnp.float32,
+      targets_dtype: object = jnp.int32,
+      gamma: float | np.integer = 2.0,
+      alpha: float | np.floating = 0.25,
+      apply_class_balancing: bool = False,
+      tol: tuple[float, float] = (1e-6, 1e-5),
+  ) -> None:
+    atol, rtol = tol
+    logits = jax.random.normal(jax.random.PRNGKey(0), shape, dtype)
+    targets_arr = jnp.asarray(targets, targets_dtype)
+    kwargs = dict(
+        gamma=gamma, alpha=alpha, apply_class_balancing=apply_class_balancing
+    )
+    loss_eager = _sparse_focal(logits, targets_arr, **kwargs)
+    loss_jit = jax.jit(lambda x, y: _sparse_focal(x, y, **kwargs))(
+        logits, targets_arr
+    )
+    hot = jax.nn.one_hot(targets_arr.astype(jnp.int32), shape[-1]) > 0
+    multi_hot = jnp.any(hot, axis=-2).astype(jnp.float32)
+    ref = keras.losses.binary_focal_crossentropy(
+        multi_hot, logits.astype(jnp.float32), from_logits=True, **kwargs
+    )
+    self.assertEqual((loss_eager.dtype, loss_jit.dtype), (dtype, dtype))
+    np.testing.assert_allclose(loss_eager, ref, atol=atol, rtol=rtol)
+    np.testing.assert_allclose(loss_jit, ref, atol=atol, rtol=rtol)
+
+  def test_sparse_focal_bce_from_logits_extreme_matches_keras(self) -> None:
+    logits = jnp.asarray(
+        [-30.0, -20.0, 0.0, 20.0, 30.0, -np.inf, np.inf], jnp.float32
+    )
+    loss = _sparse_focal(logits, jnp.asarray([0, 1, 3, 6], jnp.int32))
+    ref = keras.losses.binary_focal_crossentropy(
+        jnp.asarray([1, 1, 0, 1, 0, 0, 1], jnp.float32),
+        logits,
+        from_logits=True,
+    )
+    self.assertEqual(loss.dtype, jnp.float32)
+    np.testing.assert_allclose(loss, ref, atol=1e-5, rtol=1e-5)
+
+  def test_sparse_focal_bce_from_logits_custom_epsilon(self) -> None:
+    self.addCleanup(keras.config.set_epsilon, keras.config.epsilon())
+    keras.config.set_epsilon(1e-2)
+    logits = jnp.asarray([-20.0, 20.0, 20.0, 0.0], jnp.float32)
+    targets = jnp.asarray([0, 2], jnp.int32)
+    loss_custom = _sparse_focal(logits, targets, epsilon=1e-2)
+    loss_default = _sparse_focal(logits, targets)
+    ref = keras.losses.binary_focal_crossentropy(
+        jnp.asarray([1.0, 0.0, 1.0, 0.0], jnp.float32), logits, from_logits=True
+    )
+    np.testing.assert_allclose(loss_default, 8.058441, atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(loss_custom, ref, atol=1e-6, rtol=1e-6)
+
+  def test_sparse_focal_bce_from_logits_bf16_clipping_precision(self) -> None:
+    large_logits = jnp.asarray([10.0, 0.0], jnp.bfloat16)
+    neg_loss = _sparse_focal(large_logits, jnp.asarray([-1], jnp.int32))
+    pos_loss = _sparse_focal(large_logits, jnp.asarray([0], jnp.int32))
+    self.assertEqual((neg_loss.dtype, pos_loss.dtype), (jnp.bfloat16,) * 2)
+    np.testing.assert_allclose(
+        neg_loss.astype(jnp.float32), 5.085982, rtol=1e-2
+    )
+    np.testing.assert_allclose(
+        pos_loss.astype(jnp.float32), 0.0866434, rtol=1e-2
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='gamma2',
+          logits_vals=[1.0, -2.0],
+          target_vals=[0],
+          gamma=2.0,
+          expected_loss=1.223081e-2,
+          expected_grad=[-2.629057e-2, 2.435470e-3],
+      ),
+      dict(
+          testcase_name='gamma0',
+          logits_vals=[5.0, -20.0],
+          target_vals=[0],
+          gamma=0.0,
+          expected_loss=3.357675e-3,
+          expected_grad=[-3.346425e-3, 0.0],
+      ),
+  )
+  def test_sparse_focal_bce_from_logits_bf16_grad(
+      self,
+      logits_vals: list[float],
+      target_vals: list[int],
+      gamma: float,
+      expected_loss: float,
+      expected_grad: list[float],
+  ) -> None:
+    logits = jnp.asarray(logits_vals, jnp.bfloat16)
+    targets = jnp.asarray(target_vals, jnp.int32)
+    loss = _sparse_focal(logits, targets, gamma=gamma)
+    grad = jax.grad(lambda z: _sparse_focal(z, targets, gamma=gamma))(logits)
+    self.assertEqual((loss.dtype, grad.dtype), (jnp.bfloat16, jnp.bfloat16))
+    np.testing.assert_allclose(
+        loss.astype(jnp.float32), expected_loss, atol=1e-6, rtol=2e-2
+    )
+    np.testing.assert_allclose(
+        grad.astype(jnp.float32), expected_grad, atol=1e-6, rtol=2e-2
+    )
+
+  @parameterized.named_parameters(
+      dict(testcase_name='unbalanced', apply_class_balancing=False, alpha=0.25),
+      dict(testcase_name='balanced', apply_class_balancing=True, alpha=0.75),
+  )
+  def test_sparse_focal_bce_from_logits_jit_grad_matches_keras(
+      self, apply_class_balancing: bool, alpha: float
+  ) -> None:
+    logits = jnp.asarray(
+        [[0.5, -1.2, 2.0, -0.3], [-2.0, 0.0, 1.5, 0.8]], jnp.float32
+    )
+    targets = jnp.asarray([[-1, 2, 1, 1, 4], [0, 0, -1, 3, 5]], jnp.int32)
+    multi_hot = jnp.any(
+        jax.nn.one_hot(targets, logits.shape[-1]) > 0, axis=-2
+    ).astype(jnp.float32)
+    kwargs = dict(apply_class_balancing=apply_class_balancing, alpha=alpha)
+    grad_got = jax.jit(
+        jax.grad(lambda z: jnp.sum(_sparse_focal(z, targets, **kwargs)))
+    )(logits)
+    loss_ref = keras.losses.binary_focal_crossentropy
+    grad_ref = jax.jit(
+        jax.grad(
+            lambda z: jnp.sum(
+                loss_ref(multi_hot, z, from_logits=True, **kwargs)
+            )
+        )
+    )(logits)
+    self.assertEqual(grad_got.dtype, jnp.float32)
+    np.testing.assert_allclose(grad_got, grad_ref, atol=1e-5, rtol=1e-5)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='gamma0_pos',
+          target_vals=[0],
+          gamma=0.0,
+          expected_grad=[0.0, 0.25],
+      ),
+      dict(
+          testcase_name='gamma0_pad',
+          target_vals=[-1],
+          gamma=0.0,
+          expected_grad=[0.0, 0.25],
+      ),
+      dict(
+          testcase_name='gamma05_pos',
+          target_vals=[0],
+          expected_grad=[0.0, 0.2380428],
+      ),
+      dict(
+          testcase_name='gamma05_pad',
+          target_vals=[-1],
+          expected_grad=[0.0, 0.2380428],
+      ),
+      dict(
+          testcase_name='gamma05_neg',
+          logits_vals=[-105.0, 0.0],
+          target_vals=[1],
+          expected_grad=[0.0, -0.2380428],
+      ),
+      dict(
+          testcase_name='gamma0_neg',
+          logits_vals=[-105.0, 0.0],
+          target_vals=[1],
+          gamma=0.0,
+          expected_grad=[0.0, -0.25],
+      ),
+  )
+  def test_sparse_focal_bce_from_logits_saturated_grad_finite(
+      self,
+      target_vals: list[int],
+      expected_grad: list[float],
+      logits_vals: tuple[float, float] | list[float] = (20.0, 0.0),
+      gamma: float = 0.5,
+  ) -> None:
+    logits = jnp.asarray(logits_vals, jnp.float32)
+    targets = jnp.asarray(target_vals, jnp.int32)
+    grad = jax.jit(jax.grad(lambda x: _sparse_focal(x, targets, gamma=gamma)))(
+        logits
+    )
+    self.assertEqual(grad.dtype, jnp.float32)
+    np.testing.assert_allclose(grad, expected_grad, atol=1e-6, rtol=1e-5)
+
+  @parameterized.named_parameters(
+      dict(testcase_name='eps_zero', key='epsilon', val=0.0),
+      dict(testcase_name='eps_neg', key='epsilon', val=-0.1),
+      dict(testcase_name='eps_half', key='epsilon', val=0.5),
+      dict(testcase_name='eps_nan', key='epsilon', val=np.nan),
+      dict(testcase_name='eps_inf', key='epsilon', val=np.inf),
+      dict(testcase_name='eps_neg_inf', key='epsilon', val=-np.inf),
+      dict(testcase_name='eps_bool', key='epsilon', val=True),
+      dict(testcase_name='eps_np_bool', key='epsilon', val=np.bool_(True)),
+      dict(testcase_name='eps_str', key='epsilon', val='1e-7'),
+      dict(testcase_name='gamma_neg', key='gamma', val=-0.1),
+      dict(testcase_name='gamma_nan', key='gamma', val=np.nan),
+      dict(testcase_name='gamma_inf', key='gamma', val=np.inf),
+      dict(testcase_name='gamma_neg_inf', key='gamma', val=-np.inf),
+      dict(testcase_name='gamma_bool', key='gamma', val=False),
+      dict(testcase_name='alpha_neg', key='alpha', val=-0.1, bal=True),
+      dict(testcase_name='alpha_gt1', key='alpha', val=1.1, bal=True),
+      dict(testcase_name='alpha_nan', key='alpha', val=np.nan, bal=True),
+      dict(testcase_name='alpha_inf', key='alpha', val=np.inf, bal=True),
+      dict(testcase_name='alpha_neg_inf', key='alpha', val=-np.inf, bal=True),
+      dict(testcase_name='alpha_bool', key='alpha', val=True, bal=True),
+  )
+  def test_sparse_focal_bce_from_logits_hyperparam_raises(
+      self, key: str, val: object, bal: bool = False
+  ) -> None:
+    with self.assertRaisesRegex(ValueError, f'`{key}`'):
+      _sparse_focal(
+          jnp.zeros((2, 4), jnp.float32),
+          jnp.zeros((2, 2), jnp.int32),
+          apply_class_balancing=bal,
+          **{key: val},
+      )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='int_logits',
+          logits_dtype=jnp.int32,
+          msg='floating-point',
+      ),
+      dict(
+          testcase_name='rank',
+          logits_shape=(2, 3, 4),
+          targets_shape=(2, 3),
+          msg='rank 3',
+      ),
+      dict(testcase_name='empty_vocab', logits_shape=(2, 0), msg='`vocab`'),
+  )
+  def test_sparse_focal_bce_from_logits_input_raises(
+      self,
+      msg: str,
+      logits_shape: tuple[int, ...] = (2, 4),
+      logits_dtype: object = jnp.float32,
+      targets_shape: tuple[int, ...] = (2, 2),
+      targets_dtype: object = jnp.int32,
+  ) -> None:
+    with self.assertRaisesRegex(ValueError, msg):
+      _sparse_focal(
+          jnp.zeros(logits_shape, logits_dtype),
+          jnp.zeros(targets_shape, targets_dtype),
+      )
 
 
 if __name__ == '__main__':

@@ -13,8 +13,9 @@
 # limitations under the License.
 """Memory-efficient JAX operations for binary focal cross-entropy loss.
 
-Computes exact binary focal cross-entropy loss over large vocabulary
-without materializing full [batch, seq_len, vocab_size] logit tensors in HBM.
+Provides unmaterialized chunked focal BCE (`cut_binary_focal_cross_entropy`)
+and sparse-target clipped focal BCE over materialized logits
+(`sparse_binary_focal_cross_entropy_from_logits`).
 """
 
 import dataclasses
@@ -67,6 +68,11 @@ _fwd_pos_correction = (
     bce_ops._fwd_pos_correction  # pylint: disable=protected-access
 )
 _BLOCK_N = bce_ops._BLOCK_N  # pylint: disable=protected-access
+# pylint: disable=protected-access
+_validate_and_gather_positive_logits = (
+    bce_ops._validate_and_gather_positive_logits
+)
+# pylint: enable=protected-access
 
 
 @dataclasses.dataclass(frozen=True)
@@ -618,6 +624,108 @@ def cut_binary_focal_cross_entropy(
 
 
 cut_binary_cross_entropy = cut_binary_focal_cross_entropy
+
+
+def _is_real_scalar(val: object) -> bool:
+  return isinstance(
+      val, (int, float, np.integer, np.floating)
+  ) and not isinstance(val, (bool, np.bool_))
+
+
+def _focal_factor(
+    base: jt.Float[jt.Array, "..."], gamma: float
+) -> jt.Float[jt.Array, "..."]:
+  if gamma == 0.0:
+    return jnp.ones_like(base)
+  if gamma < 1.0:
+    # Guard base == 0 so floating-exponent lax.pow VJP does not yield NaN.
+    is_zero = base == 0.0
+    safe_base = jnp.where(is_zero, 1.0, base)
+    return jnp.where(is_zero, 0.0, jnp.power(safe_base, gamma))
+  return jnp.power(base, gamma)
+
+
+def sparse_binary_focal_cross_entropy_from_logits(
+    logits: jt.Float[jt.Array, "... V"],
+    targets: jt.Integer[jt.Array, "... L"],
+    *,
+    gamma: float = 2.0,
+    alpha: float = 0.25,
+    apply_class_balancing: bool = False,
+    epsilon: float = 1e-7,
+) -> jt.Float[jt.Array, "..."]:
+  """Computes per-position clipped focal BCE from logits and sparse targets.
+
+  Follows predictions-before-targets order (matching
+  ``cut_binary_focal_cross_entropy(activations, embeddings, targets)`` vs
+  Keras's ``(y_true, y_pred)``). For sigmoid probability ``p``, defines
+  ``p_t = p`` for ``y = 1`` and ``1 - p`` for ``y = 0``, clips ``p`` to
+  ``[epsilon, 1 - epsilon]`` solely inside ``log`` while keeping unclipped
+  ``p`` in ``(1 - p_t) ** gamma``, averages over ``V``, and casts back to
+  ``logits.dtype``. Matches ``keras.losses.binary_focal_crossentropy(...,
+  from_logits=True, label_smoothing=0.0, axis=-1)`` evaluated in ``acc_dtype =
+  jnp.result_type(logits.dtype, jnp.float32)`` (default ``epsilon = 1e-7``
+  without importing Keras). Computing in ``acc_dtype`` avoids
+  ``bfloat16``/``float16`` rounding ``1 - 1e-7`` to ``1.0`` (smaller
+  ``epsilon`` values that round in ``acc_dtype`` can still yield ``inf`` or
+  ``NaN``); ``y = 1`` logits incur bounded cancellation from adding and
+  subtracting the clipped ``y = 0`` term.
+
+  Args:
+    logits: Floating logits ``[..., V]`` with ``V >= 1``.
+    targets: Integer indices ``[..., L]`` matching ``logits`` leading shape; ids
+      outside ``[0, V)`` and duplicates are ignored (``L = 0``: all negatives).
+    gamma: Focusing exponent ``>= 0`` (finite real scalar).
+    alpha: Weight in ``[0, 1]`` for ``y = 1`` (``1 - alpha`` for ``y = 0``);
+      validated and applied only when ``apply_class_balancing`` is ``True``.
+    apply_class_balancing: Whether to apply ``alpha`` / ``1 - alpha`` weights.
+    epsilon: Probability clipping bound in ``(0, 0.5)`` inside ``log``.
+
+  Returns:
+    Per-position mean focal BCE loss ``[...]`` with dtype ``logits.dtype``.
+
+  Raises:
+    ValueError: If ``epsilon`` is outside ``(0, 0.5)``, ``gamma`` is not a
+      finite real scalar ``>= 0``, active ``alpha`` is outside ``[0, 1]``,
+      ``logits`` is not floating-point with rank ``>= 1`` and ``V >= 1``, or
+      ``targets`` has invalid dtype, rank, or leading shape.
+  """
+  if not _is_real_scalar(epsilon) or not (0.0 < epsilon < 0.5):
+    raise ValueError(f"`epsilon` must be in (0, 0.5), got {epsilon!r}.")
+  if not _is_real_scalar(gamma) or not np.isfinite(gamma) or gamma < 0.0:
+    raise ValueError(f"`gamma` must be finite >= 0, got {gamma!r}.")
+  if apply_class_balancing and (
+      not _is_real_scalar(alpha) or not (0.0 <= alpha <= 1.0)
+  ):
+    raise ValueError(f"`alpha` must be finite in [0, 1], got {alpha!r}.")
+  logits_acc, pos_logits_acc, valid_pos, out_dtype = (
+      _validate_and_gather_positive_logits(logits, targets)
+  )
+  epsilon = float(epsilon)
+  gamma = float(gamma)
+  acc_dtype = logits_acc.dtype
+  probs = jax.nn.sigmoid(logits_acc)
+  p_clip = jnp.clip(probs, epsilon, 1.0 - epsilon)
+  neg_sum = jnp.sum(
+      _focal_factor(probs, gamma) * (-jnp.log(1.0 - p_clip)),
+      axis=-1,
+      dtype=acc_dtype,
+  )
+  # Recompute on gathered positives so full [..., V] probs stays dead.
+  pos_probs = jax.nn.sigmoid(pos_logits_acc)
+  pos_p_clip = jnp.clip(pos_probs, epsilon, 1.0 - epsilon)
+  pos_loss_0 = _focal_factor(pos_probs, gamma) * (-jnp.log(1.0 - pos_p_clip))
+  pos_loss_1 = _focal_factor(1.0 - pos_probs, gamma) * (-jnp.log(pos_p_clip))
+  if apply_class_balancing:
+    alpha = float(alpha)
+    neg_sum = (1.0 - alpha) * neg_sum
+    pos_delta = alpha * pos_loss_1 - (1.0 - alpha) * pos_loss_0
+  else:
+    pos_delta = pos_loss_1 - pos_loss_0
+  pos_delta_sum = jnp.sum(
+      jnp.where(valid_pos, pos_delta, 0.0), axis=-1, dtype=acc_dtype
+  )
+  return ((neg_sum + pos_delta_sum) / logits_acc.shape[-1]).astype(out_dtype)
 
 
 def _focal_bce_bwd_kernel(
