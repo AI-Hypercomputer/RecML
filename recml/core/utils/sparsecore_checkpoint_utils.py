@@ -656,7 +656,7 @@ def reshard_stacked_array(
         reshard_body,
         out_shardings=out_sharding,
         donate_argnums=0 if can_donate else (),
-    )(stacked_array)
+    )(stacked_array)  # pyrefly: ignore[bad-argument-type]
   if is_jax_array and not stacked_array.is_deleted():
     stacked_array.delete()
   return resharded
