@@ -13,8 +13,9 @@
 # limitations under the License.
 """Binary cross-entropy loss implementation with optimized memory footprint.
 
-This implementation computes BCE loss without materializing the [B, N, V] logits
-matrix in memory, by chunking the vocabulary dimension.
+Provides unmaterialized chunked BCE (`cut_binary_cross_entropy`), sparse-target
+BCE over materialized logits (`sparse_binary_cross_entropy_from_logits`), and
+target deduplication (`unique_valid_targets`).
 """
 
 from collections.abc import Callable
@@ -296,17 +297,49 @@ class BCEConfig:
   emb_spec: jax.sharding.PartitionSpec | None = None
 
 
-def _unique_valid_targets(
-    targets_2d: jt.Int[jt.Array, "N L"],
+def unique_valid_targets(
+    targets: jt.Integer[jt.Array, "... L"],
     vocab: int,
-) -> tuple[jt.Int[jt.Array, "N L"], jt.Bool[jt.Array, "N L"]]:
-  """Returns sorted in-bounds target indices in [0, vocab) and a unique mask."""
-  sorted_t = jnp.sort(targets_2d, axis=-1)
+) -> tuple[jt.Integer[jt.Array, "... L"], jt.Bool[jt.Array, "... L"]]:
+  """Sorts target indices along the last axis and masks unique in-bounds ids.
+
+  Args:
+    targets: Integer ids of shape ``[..., L]`` (rank ``>= 1``). Ids outside
+      ``[0, vocab)`` and duplicates are masked out.
+    vocab: Positive integer vocabulary size (booleans are rejected).
+
+  Returns:
+    Tuple ``(safe_targets, valid_pos)`` of shape ``[..., L]``. ``safe_targets``
+    is sorted ascending along the last axis with invalid or duplicate entries
+    replaced by ``0`` (widening integer dtypes narrower than 32 bits to
+    ``int32``); ``valid_pos`` is ``True`` only for each unique in-bounds
+    id's first slot.
+
+  Raises:
+    ValueError: If ``vocab`` is not a positive integer (including booleans), or
+      ``targets`` is not an integer array with rank ``>= 1``.
+  """
+  is_int_vocab = isinstance(vocab, (int, np.integer)) and not isinstance(
+      vocab, (bool, np.bool_)
+  )
+  if not is_int_vocab or vocab <= 0:
+    raise ValueError(f"`vocab` must be a positive integer, got {vocab!r}.")
+  vocab = int(vocab)
+  targets_arr = jnp.asarray(targets)
+  if targets_arr.ndim < 1 or not jnp.issubdtype(targets_arr.dtype, jnp.integer):
+    raise ValueError(
+        "`targets` must be an integer array with rank >= 1, got"
+        f" shape={targets_arr.shape}, dtype={targets_arr.dtype}."
+    )
+  # Widen narrow ints so `sorted_t < vocab` cannot wrap when vocab exceeds max.
+  if targets_arr.dtype.itemsize < 4:
+    targets_arr = targets_arr.astype(jnp.int32)
+  sorted_t = jnp.sort(targets_arr, axis=-1)
   valid_pos = (sorted_t >= 0) & (sorted_t < vocab)
-  if targets_2d.shape[-1] > 1:
-    valid_pos = valid_pos & jnp.concatenate(
-        [jnp.ones_like(valid_pos[:, :1]), sorted_t[:, 1:] != sorted_t[:, :-1]],
-        axis=-1,
+  if sorted_t.shape[-1] > 1:
+    is_first = jnp.ones_like(valid_pos[..., :1])
+    valid_pos &= jnp.concatenate(
+        [is_first, sorted_t[..., 1:] != sorted_t[..., :-1]], axis=-1
     )
   return jnp.where(valid_pos, sorted_t, 0), valid_pos
 
@@ -324,7 +357,7 @@ def _fwd_pos_correction(
     jt.Float[jt.Array, "N"],
 ]:
   """Returns (delta_loss_sum, tp_pos, num_pos) for positive targets."""
-  safe_t, valid_pos = _unique_valid_targets(targets_2d, embeddings.shape[0])
+  safe_t, valid_pos = unique_valid_targets(targets_2d, embeddings.shape[0])
   pos_logits = jnp.einsum(
       "nd,nld->nl",
       activations_2d,
@@ -820,6 +853,78 @@ def cut_binary_cross_entropy(
     return loss
 
 
+def _validate_and_gather_positive_logits(
+    logits: jt.Float[jt.Array, "... V"],
+    targets: jt.Integer[jt.Array, "... L"],
+) -> tuple[
+    jt.Float[jt.Array, "... V"],
+    jt.Float[jt.Array, "... L"],
+    jt.Bool[jt.Array, "... L"],
+    jax.typing.DTypeLike,
+]:
+  """Validates inputs, casts to >= float32, and gathers positive logits."""
+  logits_arr, targets_arr = jnp.asarray(logits), jnp.asarray(targets)
+  if logits_arr.ndim < 1 or not jnp.issubdtype(logits_arr.dtype, jnp.floating):
+    raise ValueError(
+        "`logits` must be a floating-point array with rank >= 1, got"
+        f" shape={logits_arr.shape}, dtype={logits_arr.dtype}."
+    )
+  if (targets_arr.ndim, targets_arr.shape[:-1]) != (
+      logits_arr.ndim,
+      logits_arr.shape[:-1],
+  ):
+    raise ValueError(
+        f"`targets` shape {targets_arr.shape} must have rank"
+        f" {logits_arr.ndim} and leading shape {logits_arr.shape[:-1]}"
+        f" matching `logits` shape {logits_arr.shape}."
+    )
+  safe_t, valid_pos = unique_valid_targets(targets_arr, logits_arr.shape[-1])
+  # Cast before gathering so backward fan-out sums in acc_dtype, not bf16/f16.
+  acc_dtype = jnp.result_type(logits_arr.dtype, jnp.float32)
+  logits_acc = logits_arr.astype(acc_dtype)
+  pos_logits_acc = jnp.take_along_axis(logits_acc, safe_t, axis=-1)
+  return logits_acc, pos_logits_acc, valid_pos, logits_arr.dtype
+
+
+def sparse_binary_cross_entropy_from_logits(
+    logits: jt.Float[jt.Array, "... V"],
+    targets: jt.Integer[jt.Array, "... L"],
+) -> jt.Float[jt.Array, "..."]:
+  """Computes per-position mean BCE from materialized logits and sparse targets.
+
+  Follows this module's predictions-before-targets order (matching
+  ``cut_binary_cross_entropy(activations, embeddings, targets)`` rather than
+  Keras's ``(y_true, y_pred)``). Computes and accumulates in ``acc_dtype =
+  jnp.result_type(logits.dtype, jnp.float32)``, divides by ``V``, and casts
+  back to ``logits.dtype``. Negative-class (``y = 0``) ``-inf`` logits
+  contribute ``0.0`` (not ``NaN``), positive-class (``y = 1``) ``+inf`` logits
+  yield ``NaN``, and large positive-class logits incur cancellation proportional
+  to ``sum(pos_logits) * eps(acc_dtype)``.
+
+  Args:
+    logits: Floating-point logits of shape ``[..., V]`` with ``V >= 1``.
+    targets: Integer positive-class indices of shape ``[..., L]`` matching
+      ``logits`` rank and leading shape; ids outside ``[0, V)`` and duplicates
+      are ignored, and ``L = 0`` treats all classes as negative.
+
+  Returns:
+    Per-position mean BCE loss of shape ``[...]`` and dtype ``logits.dtype``.
+
+  Raises:
+    ValueError: If ``logits`` is not floating-point with rank ``>= 1`` and
+      ``V >= 1``, or if ``targets`` has invalid dtype, rank, or leading shape.
+  """
+  logits_acc, pos_logits_acc, valid_pos, out_dtype = (
+      _validate_and_gather_positive_logits(logits, targets)
+  )
+  acc_dtype = logits_acc.dtype
+  neg_sum = jnp.sum(jax.nn.softplus(logits_acc), axis=-1, dtype=acc_dtype)
+  pos_sum = jnp.sum(
+      jnp.where(valid_pos, pos_logits_acc, 0.0), axis=-1, dtype=acc_dtype
+  )
+  return ((neg_sum - pos_sum) / logits_acc.shape[-1]).astype(out_dtype)
+
+
 def _pallas_lane() -> int:
   """TPU MXU lane width - VMEM minor-axis tile constraint."""
   if any(d.platform == "tpu" for d in jax.devices()):
@@ -1060,7 +1165,7 @@ def _apply_bwd_pos_correction(
     ) = None,
 ) -> tuple[jt.Float[jt.Array, "N D"], jt.Float[jt.Array, "V D"]]:
   """Applies the sparse positive-target gradient correction."""
-  safe_t, valid_pos = _unique_valid_targets(targets_2d, embeddings.shape[0])
+  safe_t, valid_pos = unique_valid_targets(targets_2d, embeddings.shape[0])
   pos_emb = embeddings[safe_t]
   raw_diff = (
       -1.0
