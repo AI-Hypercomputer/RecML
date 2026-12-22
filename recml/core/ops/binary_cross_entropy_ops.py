@@ -859,6 +859,45 @@ def _bce_fwd_local(
         jnp.reshape(tn_final, (batch, seq_len)),
     )
   else:
+    if config.optimize_large_l or targets_2d.shape[-1] == 0:
+      if block_v > vocab:
+        raise ValueError(
+            f"block_v ({block_v}) must not exceed the vocabulary size"
+            f" ({vocab}); callers must clamp block_v before chunking."
+        )
+
+      def _loss_zero_sum(
+          emb_chunk: jt.Float[jt.Array, "_ D"],
+      ) -> jt.Float[jt.Array, "N"]:
+        logits = jax.lax.dot(
+            activations_2d,
+            emb_chunk,
+            dimension_numbers=(((1,), (1,)), ((), ())),
+            preferred_element_type=jnp.float32,
+            precision=jax.lax.Precision.DEFAULT,
+        )
+        return jnp.sum(
+            jnp.maximum(logits, 0.0) + jnp.log1p(jnp.exp(-jnp.abs(logits))),
+            axis=-1,
+        )
+
+      def _scan_step(acc, j):
+        emb = jax.lax.dynamic_slice_in_dim(embeddings, j * block_v, block_v)
+        return acc + _loss_zero_sum(emb), None
+
+      full_blocks, rem = divmod(vocab, block_v)
+      loss_final = jnp.zeros((n,), dtype=jnp.float32)
+      if full_blocks > 0:
+        loss_final, _ = jax.lax.scan(
+            _scan_step, loss_final, jnp.arange(full_blocks)
+        )
+      if rem > 0:
+        loss_final += _loss_zero_sum(embeddings[full_blocks * block_v :])
+      if config.optimize_large_l and targets_2d.shape[-1] > 0:
+        loss_final += _fwd_pos_correction(
+            activations_2d, embeddings, targets_2d
+        )[0]
+      return jnp.reshape(loss_final, (batch, seq_len))
 
     def v_body_no_metrics(
         loss_acc: jt.Float[jt.Array, "N"],
@@ -871,11 +910,6 @@ def _bce_fwd_local(
 
     init = jnp.zeros((n,), dtype=jnp.float32)
     loss_final, _ = jax.lax.scan(v_body_no_metrics, init, jnp.arange(v_blocks))
-    if config.optimize_large_l:
-      loss_final = (
-          loss_final
-          + _fwd_pos_correction(activations_2d, embeddings, targets_2d)[0]
-      )
     return jnp.reshape(loss_final, (batch, seq_len))
 
 
@@ -2304,35 +2338,39 @@ def _bce_bwd_pallas_cutbce(
   else:
     embeddings_padded = embeddings
 
-  # Transpose and pad targets: (n, labels) -> (labels, n) ->
-  # (l_padded, padded_n)
+  # Transpose and pad targets: (padded_n, labels) -> (l_padded, padded_n)
   num_sublanes = _pallas_sublane()
   l_padded = max(num_sublanes, pl.align_to(labels, num_sublanes))
   targets_t = jnp.transpose(targets_2d, (1, 0))
-  if l_padded > labels or padded_n > n:
+  if l_padded > labels:
     targets_padded = jnp.pad(
-        targets_t,
-        ((0, l_padded - labels), (0, padded_n - n)),
-        constant_values=-1,
+        targets_t, ((0, l_padded - labels), (0, 0)), constant_values=-1
     ).astype(jnp.int32)
   else:
     targets_padded = targets_t.astype(jnp.int32)
 
-  # Transpose and pad dloss: (n, 1) -> (1, n) -> (1, padded_n)
-  dloss_t = jnp.transpose(dloss_2d, (1, 0))
-  if padded_n > n:
-    dloss_padded = jnp.pad(dloss_t, ((0, 0), (0, padded_n - n))).astype(
-        embeddings.dtype
+  # Transpose dloss: (padded_n, 1) -> (1, padded_n)
+  dloss_padded = jnp.transpose(dloss_2d, (1, 0)).astype(embeddings.dtype)
+
+  # On TPU v6e+ (256x256 MXU), promote the inner token tile to 256 when
+  # padded_n is divisible by 256 and VMEM headroom allows.
+  inner_block_n = block_n
+  if _get_mxu_size() >= 256 and block_n < 256 and padded_n % 256 == 0:
+    est_vmem = (
+        _vocab_bytes_per_block_v(padded_d, block_n, jnp.float32) * block_v
+        + _TOKEN_VMEM_TILES * padded_n * padded_d * 4
+        + _LOGIT_VMEM_TILES * (256 - block_n) * block_v * 4
     )
-  else:
-    dloss_padded = dloss_t.astype(embeddings.dtype)
+    if est_vmem <= int(_pallas_vmem_budget() * 0.80):
+      inner_block_n = 256
+  inner_n_blocks = padded_n // inner_block_n
 
   d_emb_padded, d_act_partials = pl.pallas_call(
       functools.partial(
           _bce_bwd_kernel_cutbce,
           block_v=block_v,
-          block_n=block_n,
-          n_blocks=n_blocks,
+          block_n=inner_block_n,
+          n_blocks=inner_n_blocks,
           vocab=vocab,
           labels=labels,
           n_real=n,
