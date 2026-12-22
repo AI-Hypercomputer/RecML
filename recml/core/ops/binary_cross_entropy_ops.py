@@ -62,9 +62,13 @@ _BYTES_IN_MB = 1024 * 1024
 #
 # VMEM tile inventory (_VOCAB_VMEM_TILES / _LOGIT_VMEM_TILES /
 # _TOKEN_VMEM_TILES):
-#   Counts of the live buffers _bce_bwd_kernel keeps in VMEM at once, so that
-#   the sizing helpers below can derive block sizes from the chip's reported
-#   VMEM capacity instead of byte products measured on one generation.
+#   Counts of the live buffers the backward kernels keep in VMEM at once, so
+#   that the sizing helpers below can derive block sizes from the chip's
+#   reported VMEM capacity instead of byte products measured on one generation.
+#   The buffer names are those of the baseline kernel (_bce_bwd_kernel_cutbce).
+#   The FlashBCE kernel (_bce_bwd_kernel) keeps the same counts with one
+#   de_banks / da_banks accumulator each; its three extra accumulator banks are
+#   budgeted separately (see _POS_4BANK_VMEM_RATIO).
 #   - _VOCAB_VMEM_TILES: per-block_v rows of width padded_d, namely the
 #     embedding block (emb_ref), the gradient output block (d_emb_ref), the
 #     float32 accumulator (d_emb_scratch) and the two staging buffers Mosaic
@@ -74,7 +78,8 @@ _BYTES_IN_MB = 1024 * 1024
 #     gradient temporaries derived from it inside loop_body.
 #   - _TOKEN_VMEM_TILES: per-token rows of width padded_d that stay resident
 #     for the whole vocabulary grid: the activation block plus the two
-#     d_act_partials staging buffers (1 load + 2 stores).
+#     d_act staging/accumulator buffers (1 load + 2 stores for baseline
+#     d_act_partials or in-VMEM d_act accumulation).
 #
 # _VOCAB_VMEM_SHARE / _SMALL_VMEM_SHARE:
 #   Fraction of the VMEM budget the vocabulary-side working set may claim. The
@@ -90,9 +95,26 @@ _BYTES_IN_MB = 1024 * 1024
 _RESERVE_MB: float = 16.0
 _TARGET_RATIO: float = 0.8
 _BLOCK_N: int = 128
+# Bit-packing layout for SMEM positive-target entries: (local_v << 16) | tok.
+_POS_TOKEN_BITS: int = 16
+_POS_TOKEN_MASK: int = (1 << _POS_TOKEN_BITS) - 1
+_POS_GROUP: int = 16
+# Signed int32 upper half leaves 15 bits for local_v (max 32,768).
+_MAX_PACKED_DIM: int = 1 << (31 - _POS_TOKEN_BITS)
+# Cap SMEM positive list (int32 entries = N * L) at ~640 KB so pos_packed,
+# pos_offsets, and pos_scale fit comfortably inside TPU 1 MiB SMEM.
+_MAX_SMEM_POS_ENTRIES: int = 163_840
+# Leave 12% VMEM headroom for compiler temporaries when allocating 3 extra
+# VMEM accumulator banks for unrolled 4-bank positive-target updates.
+_POS_4BANK_VMEM_RATIO: float = 0.88
 _VOCAB_VMEM_TILES: int = 5
 _LOGIT_VMEM_TILES: int = 4
 _TOKEN_VMEM_TILES: int = 3
+# Forward Pallas kernel has no d_emb/d_act scratch buffers: only double-buffered
+# emb_ref (2), logits/softplus temporaries (2), and act_ref (1).
+_FWD_VOCAB_VMEM_TILES: int = 2
+_FWD_LOGIT_VMEM_TILES: int = 2
+_FWD_TOKEN_VMEM_TILES: int = 1
 _VOCAB_VMEM_SHARE: float = 0.5
 _SMALL_VMEM_SHARE: float = 0.3
 _MIN_CHUNK_TILES: int = 4
@@ -148,6 +170,21 @@ def _auto_block_v(
   # Don't exceed vocab_size
   block_v = min(vocab_size, block_v)
   return block_v
+
+
+def _auto_block_n(local_n: int, hidden: int) -> int:
+  """Selects backward token tile size balancing MXU fill and VMEM headroom."""
+  lane = _pallas_lane()
+  # Only promote block_n above lane on 256x256 MXU chips (v6e / TPU7x+) with
+  # sufficient VMEM headroom; 128x128 MXU chips (v5e/v5p) gain no MXU fill from
+  # larger block_n while paying higher logit-tile VMEM pressure.
+  if _get_mxu_size() < 256 or _pallas_vmem_budget() < 48 * _BYTES_IN_MB:
+    return lane
+  if hidden <= 128 and 512 <= local_n <= 16_384 and local_n % 512 == 0:
+    return 512
+  if local_n >= 256 and local_n % 256 == 0:
+    return 256
+  return lane
 
 
 def _get_sharding(x: jt.ArrayLike) -> jax.sharding.Sharding | None:
@@ -228,6 +265,31 @@ def _local_tokens(
   return max(n // shards, 1)
 
 
+def _local_vocab(
+    embeddings: jt.Float[jt.Array, "V D"],
+    mesh: jax.sharding.Mesh | jax.sharding.AbstractMesh | None = None,
+    emb_spec: jax.sharding.PartitionSpec | None = None,
+) -> int:
+  """Estimates the number of vocabulary rows a single device holds."""
+  vocab = embeddings.shape[0]
+  if mesh is None or emb_spec is None:
+    sharding = _get_sharding(embeddings)
+    if isinstance(sharding, jax.sharding.NamedSharding):
+      mesh = mesh or sharding.mesh
+      emb_spec = emb_spec or sharding.spec
+  if mesh is None or emb_spec is None or not _has_non_manual_axes(mesh):
+    return vocab
+  axis0 = tuple(emb_spec)[0] if len(emb_spec) > 0 else None
+  if axis0 is None:
+    return vocab
+  factor = 1
+  for name in axis0 if isinstance(axis0, tuple) else (axis0,):
+    if name not in mesh.shape:
+      return vocab
+    factor *= mesh.shape[name]
+  return max(vocab // factor, 1)
+
+
 def _replicate_hidden_dim(
     x: jt.Float[jt.Array, "... D"],
 ) -> jt.Float[jt.Array, "... D"]:
@@ -261,8 +323,9 @@ class BCEConfig:
       backward kernel inner loop.
     compute_metrics: Whether the forward pass also accumulates the TP, FP, FN
       and TN counts alongside the loss.
-    use_pallas: Whether to use the Pallas TPU kernels for the backward pass. If
-      False, a pure JAX implementation is used instead.
+    use_pallas: Whether to use the Pallas TPU kernels for the backward pass
+      (and forward pass when `use_pallas_fwd=True`). If False, a pure JAX
+      implementation is used instead.
     mesh: Optional device mesh describing how the inputs are sharded. Used
       together with `act_spec` and `emb_spec` to shard the backward pass; if
       None, the sharding is inferred from the input arrays.
@@ -279,7 +342,27 @@ class BCEConfig:
       positive-target correction. Defaults to False.
     force_bwd_block_v: Whether to force the backward pass to use `block_v`
       directly (aligned to lane width and capped by vocabulary size) instead of
-      clamping to `_max_safe_block_v`. Defaults to False.
+      clamping to `_max_safe_block_v`. The Pallas forward kernel always sizes
+      its own `block_v`. Defaults to False.
+    use_pallas_fwd: Whether to use the 2D pipelined Pallas forward kernel on
+      TPU v5+ instead of the baseline XLA `lax.scan` forward. Defaults to False.
+    accumulate_d_act_in_vmem: Whether to accumulate `d_activations` across
+      vocabulary blocks in VMEM inside the Pallas backward kernel instead of
+      materializing `[v_blocks, N, D]` `d_act_partials` in HBM. Defaults to
+      False.
+    fuse_bwd_pos_correction: Whether to fuse sparse positive-target gradient
+      updates into the Pallas backward kernel via SMEM-bucketed VMEM updates
+      (requires `accumulate_d_act_in_vmem=True` and `optimize_large_l=True`).
+      Defaults to False.
+    use_balanced_block_v: Whether `_effective_block_v` searches balanced
+      vocabulary divisors to minimize tail padding. Defaults to False.
+    use_sublane_vocab_alignment: Whether the Pallas kernels read the table
+      without padding its rows to `v_blocks * block_v` (see
+      `_table_hbm_rows`). Defaults to False.
+
+  Raises:
+    ValueError: If `fuse_bwd_pos_correction=True` without
+      `accumulate_d_act_in_vmem=True`.
   """
 
   block_v: int
@@ -289,11 +372,23 @@ class BCEConfig:
   global_vocab: int | None = None
   optimize_large_l: bool = False
   force_bwd_block_v: bool = False
+  use_pallas_fwd: bool = False
+  accumulate_d_act_in_vmem: bool = False
+  fuse_bwd_pos_correction: bool = False
+  use_balanced_block_v: bool = False
+  use_sublane_vocab_alignment: bool = False
 
   # Sharding specs for VJP backward pass optimization
   mesh: jax.sharding.Mesh | None = None
   act_spec: jax.sharding.PartitionSpec | None = None
   emb_spec: jax.sharding.PartitionSpec | None = None
+
+  def __post_init__(self):
+    if self.fuse_bwd_pos_correction and not self.accumulate_d_act_in_vmem:
+      raise ValueError(
+          "`fuse_bwd_pos_correction=True` requires"
+          " `accumulate_d_act_in_vmem=True`."
+      )
 
 
 def _unique_valid_targets(
@@ -388,6 +483,285 @@ def _bce_fwd_chunk(
   return loss_sum, logits, targets_chunk, valid_mask
 
 
+_FwdOut = (
+    tuple[
+        jt.Float[jt.Array, "... B N"],
+        jt.Float[jt.Array, "... B N"],
+        jt.Float[jt.Array, "... B N"],
+        jt.Float[jt.Array, "... B N"],
+        jt.Float[jt.Array, "... B N"],
+    ]
+    | jt.Float[jt.Array, "... B N"]
+)
+
+
+def _pad_2d(
+    x: jax.Array, rows: int, cols: int, pad_val: int | float = 0
+) -> jax.Array:
+  """Pads a 2D array to `(rows, cols)`, returning `x` unchanged if exact."""
+  r_pad, c_pad = rows - x.shape[0], cols - x.shape[1]
+  if r_pad == 0 and c_pad == 0:
+    return x
+  return jnp.pad(x, ((0, r_pad), (0, c_pad)), constant_values=pad_val)
+
+
+def _table_hbm_rows(
+    config: BCEConfig, vocab: int, block_v: int, v_blocks: int
+) -> int:
+  """Returns the number of table rows the Pallas kernels are given in HBM.
+
+  Padding the table to a whole number of `block_v` tiles copies it, and so
+  does padding it by a few rows. With `use_sublane_vocab_alignment`, a table
+  of at least `block_v` rows is therefore passed as it is. The last tile then
+  reaches past the end of the table, and the kernels mask the rows at and
+  after `vocab`.
+
+  Args:
+    config: Configuration of the kernels.
+    vocab: Number of rows of the table.
+    block_v: Vocabulary tile size of the kernel.
+    v_blocks: Number of vocabulary tiles.
+
+  Returns:
+    The row count to pad the table to. Equal to `vocab` when no copy is
+    needed.
+  """
+  if config.use_sublane_vocab_alignment and not _pallas_interpret():
+    return max(vocab, block_v)
+  return v_blocks * block_v
+
+
+def _prepare_pallas_targets(
+    targets_2d: jax.Array,
+    labels: int,
+    padded_n: int,
+    block_n: int,
+    num_sublanes: int,
+    is_2d_grid: bool,
+) -> tuple[jax.Array | None, pl.BlockSpec | None]:
+  """Transposes and pads `[N, labels]` targets for Pallas VMEM streaming."""
+  if labels <= 0:
+    return None, None
+  l_padded = max(num_sublanes, pl.align_to(labels, num_sublanes))
+  tgt_t = jnp.transpose(targets_2d[:, :labels], (1, 0))
+  tgt_padded = _pad_2d(tgt_t, l_padded, padded_n, -1).astype(jnp.int32)
+  idx_map = (lambda i, j: (0, i)) if is_2d_grid else (lambda v: (0, 0))
+  return tgt_padded, pl.BlockSpec((l_padded, block_n), idx_map)
+
+
+def _match_tile_targets(
+    tgt_sub: jax.Array, col_ids: jax.Array, labels: int, tile_n: int
+) -> jax.Array:
+  """Returns boolean `[tile_n, block_v]` mask matching positive target IDs."""
+  y_true = jnp.zeros((tile_n, col_ids.shape[1]), dtype=jnp.bool_)
+  for l_idx in range(labels):
+    y_true = y_true | (tgt_sub[l_idx : l_idx + 1, :].T == col_ids)
+  return y_true
+
+
+def _select_block_n(n: int, max_block_n: int, lane: int) -> int:
+  """Picks the largest tile in {512, 256, lane} <= max_block_n dividing `n`."""
+  if n < lane:
+    return lane
+  for candidate in (512, 256, lane):
+    if candidate <= max_block_n and candidate >= lane and n % candidate == 0:
+      return candidate
+  return lane
+
+
+def _bce_fwd_kernel(
+    act_ref: jax.Ref,
+    emb_ref: jax.Ref,
+    tgt_ref: jax.Ref | None,
+    out_refs: tuple[jax.Ref, ...],
+    scratch_refs: tuple[jax.Ref, ...],
+    *,
+    chunk_n: int,
+    fwd_block_n: int,
+    block_v: int,
+    v_blocks: int,
+    vocab: int,
+    labels: int,
+    compute_metrics: bool,
+) -> None:
+  """2D-tiled Pallas TPU forward kernel with full-block MXU/VPU pipelining."""
+  j = pl.program_id(1)
+  num_sublanes = scratch_refs[0].shape[0]
+
+  @pl.when(j == 0)
+  def _init_accumulators():
+    z = jnp.zeros(scratch_refs[0].shape, jnp.float32)
+    for ref in scratch_refs:
+      ref[...] = z
+
+  n_sub_blocks = chunk_n // fwd_block_n
+  col_ids = j * block_v + jax.lax.broadcasted_iota(jnp.int32, (1, block_v), 1)
+  valid_v = col_ids < vocab if vocab % block_v != 0 else None
+  emb_block = (
+      jnp.where(valid_v.T, emb_ref[...], 0.0)
+      if valid_v is not None
+      else emb_ref[...]
+  )
+
+  def n_loop_body(nc: jax.Array, _: None) -> None:
+    n_slice = pl.ds(nc * fwd_block_n, fwd_block_n)
+
+    def _acc(ref: jax.Ref, vals_1d: jax.Array) -> None:
+      ref[:, n_slice] = ref[:, n_slice] + jnp.broadcast_to(
+          vals_1d[None, :], (num_sublanes, fwd_block_n)
+      )
+
+    logits = jax.lax.dot(
+        act_ref[n_slice, :],
+        emb_block,
+        dimension_numbers=(((1,), (1,)), ((), ())),
+        preferred_element_type=jnp.float32,
+        precision=jax.lax.Precision.DEFAULT,
+    )
+    loss_chunk = jnp.maximum(logits, 0.0) + jnp.log1p(jnp.exp(-jnp.abs(logits)))
+
+    y_true = None
+    if labels > 0:
+      assert tgt_ref is not None
+      y_true = _match_tile_targets(
+          tgt_ref[:, n_slice], col_ids, labels, fwd_block_n
+      )
+      loss_chunk = loss_chunk - jnp.where(y_true, logits, 0.0)
+
+    if valid_v is not None:
+      loss_chunk = jnp.where(valid_v, loss_chunk, 0.0)
+    _acc(scratch_refs[0], jnp.sum(loss_chunk, axis=-1))
+    if not compute_metrics:
+      return
+
+    preds = (logits > 0.0) & valid_v if valid_v is not None else (logits > 0.0)
+    if labels == 0:
+      _acc(scratch_refs[1], jnp.sum(preds, axis=-1).astype(jnp.float32))
+      return
+
+    assert y_true is not None
+    tgt_masked = y_true & valid_v if valid_v is not None else y_true
+    tp = tgt_masked & preds
+    tn_raw = ~(tgt_masked | preds)
+    tn = tn_raw & valid_v if valid_v is not None else tn_raw
+    for ref, m in zip(scratch_refs[1:], (tp, preds ^ tp, tgt_masked ^ tp, tn)):
+      _acc(ref, jnp.sum(m, axis=-1).astype(jnp.float32))
+
+  if n_sub_blocks == 1:
+    n_loop_body(jnp.int32(0), None)
+  else:
+    jax.lax.fori_loop(0, n_sub_blocks, n_loop_body, None)
+
+  @pl.when(j == v_blocks - 1)
+  def _store_outputs():
+    for out_ref, scratch_ref in zip(out_refs, scratch_refs):
+      out_ref[...] = scratch_ref[...]
+
+
+def _bce_fwd_pallas(
+    config: BCEConfig,
+    activations: jt.Float[jt.Array, "B N D"],
+    embeddings: jt.Float[jt.Array, "V D"],
+    targets: jt.Int[jt.Array, "B N L"],
+) -> _FwdOut:
+  """Computes forward BCE loss and optional metrics using a 2D Pallas kernel."""
+  batch, seq_len, hidden = activations.shape
+  vocab = embeddings.shape[0]
+  n = batch * seq_len
+  lane, num_sublanes = _pallas_lane(), _pallas_sublane()
+
+  labels = 0 if config.optimize_large_l else targets.shape[-1]
+  num_outs = 1 if not config.compute_metrics else (2 if labels == 0 else 5)
+  est_block_n = _select_block_n(pl.align_to(max(n, lane), lane), 512, lane)
+  padded_d, block_v = _fwd_effective_block_v(
+      config, hidden, vocab, est_block_n
+  )
+  max_chunk_n = _max_safe_fwd_chunk_n(
+      _pallas_vmem_budget(),
+      padded_d,
+      block_v,
+      est_block_n,
+      labels=labels,
+      num_outs=num_outs,
+  )
+  chunk_n = (
+      pl.align_to(max(n, lane), lane)
+      if n <= max_chunk_n
+      else _balanced_chunk_n(n, max_chunk_n)
+  )
+  n_outer = (n + chunk_n - 1) // chunk_n
+  padded_n = n_outer * chunk_n
+  # Keep `block_v` fixed to the size `chunk_n` was budgeted against (lowering
+  # `fwd_block_n` only shrinks logit tiles and never increases VMEM pressure).
+  fwd_block_n = _select_block_n(chunk_n, est_block_n, lane)
+  v_blocks = (vocab + block_v - 1) // block_v
+  vocab_hbm = _table_hbm_rows(config, vocab, block_v, v_blocks)
+
+  activations_2d = jnp.reshape(activations, (n, hidden))
+  targets_2d = jnp.reshape(targets, (n, -1))
+  activations_padded = _pad_2d(activations_2d, padded_n, padded_d)
+  embeddings_padded = _pad_2d(embeddings, vocab_hbm, padded_d)
+  targets_padded, tgt_spec = _prepare_pallas_targets(
+      targets_2d, labels, padded_n, chunk_n, num_sublanes, is_2d_grid=True
+  )
+
+  vec_shape = jax.ShapeDtypeStruct((num_sublanes, padded_n), jnp.float32)
+  vec_spec = pl.BlockSpec((num_sublanes, chunk_n), lambda i, j: (0, i))
+  vec_vmem = pltpu.VMEM((num_sublanes, chunk_n), jnp.float32)
+
+  (outs,) = pl.pallas_call(
+      functools.partial(
+          _bce_fwd_kernel,
+          chunk_n=chunk_n,
+          fwd_block_n=fwd_block_n,
+          block_v=block_v,
+          v_blocks=v_blocks,
+          vocab=vocab,
+          labels=labels,
+          compute_metrics=config.compute_metrics,
+      ),
+      out_shape=((vec_shape,) * num_outs,),
+      grid=(n_outer, v_blocks),
+      in_specs=(
+          pl.BlockSpec((chunk_n, padded_d), lambda i, j: (i, 0)),
+          pl.BlockSpec((block_v, padded_d), lambda i, j: (j, 0)),
+          tgt_spec,
+      ),
+      out_specs=((vec_spec,) * num_outs,),
+      scratch_shapes=((vec_vmem,) * num_outs,),
+      compiler_params=pltpu.CompilerParams(
+          dimension_semantics=("parallel", "arbitrary"),
+          vmem_limit_bytes=_pallas_vmem_budget(),
+      ),
+      interpret=_pallas_interpret(),
+  )(activations_padded, embeddings_padded, targets_padded)
+
+  loss_final = outs[0][0, :n]
+  if not config.compute_metrics:
+    if config.optimize_large_l:
+      loss_final += _fwd_pos_correction(
+          activations_2d, embeddings, targets_2d
+      )[0]
+    return jnp.reshape(loss_final, (batch, seq_len))
+
+  if labels == 0:
+    fp_zero = outs[1][0, :n]
+    delta_loss, tp_final, num_pos = _fwd_pos_correction(
+        activations_2d, embeddings, targets_2d
+    )
+    loss_final = loss_final + delta_loss
+    fp_final = fp_zero - tp_final
+    fn_final = num_pos - tp_final
+    tn_final = (float(vocab) - fp_zero) - fn_final
+    metrics = (loss_final, tp_final, fp_final, fn_final, tn_final)
+  else:
+    metrics = tuple(o[0, :n] for o in outs)
+  loss_out, tp_out, fp_out, fn_out, tn_out = (
+      jnp.reshape(m, (batch, seq_len)) for m in metrics
+  )
+  return (loss_out, tp_out, fp_out, fn_out, tn_out)
+
+
 def _bce_fwd_local(
     config: BCEConfig,
     activations: jt.Float[jt.Array, "B N D"],
@@ -404,6 +778,13 @@ def _bce_fwd_local(
     | jt.Float[jt.Array, "B N"]
 ):
   """Computes the sum of Loss(x_v, target_v) over all V block-wise, and metrics."""
+  if (
+      config.use_pallas
+      and config.use_pallas_fwd
+      and _supports_pallas_sublane_gather()
+  ):
+    return _bce_fwd_pallas(config, activations, embeddings, targets)
+
   block_v = config.block_v
   batch, seq_len, hidden = activations.shape
   vocab = embeddings.shape[0]
@@ -517,6 +898,96 @@ def _cut_binary_cross_entropy(
   return outputs
 
 
+def _run_fwd_unsharded(
+    config: BCEConfig,
+    activations: jt.Float[jt.Array, "... B N D"],
+    embeddings: jt.Float[jt.Array, "V D"],
+    targets: jt.Int[jt.Array, "... B N L"],
+) -> _FwdOut:
+  """Runs `_bce_fwd_local` on per-shard 3D or 4D inputs."""
+  # `_bce_fwd_local` is written against a 3D `[B, N, D]` array: it unpacks
+  # exactly three dims and flattens `[B, N]` into the `N` rows of the blocked
+  # matmul. 4D `[X, B, N, D]` inputs are therefore mapped rather than reshaped
+  # to `[X * B, N, D]`, which keeps the shared-targets case (3D `[B, N, L]`
+  # alongside 4D activations) a plain `in_axes=None` instead of an explicit
+  # broadcast. The two spellings cost the same memory: vmap vectorizes, so one
+  # chunk of logits is a single `[X, B * N, block_v]` buffer rather than `X`
+  # separate `[B * N, block_v]` tiles, exactly as a reshape to `[X * B, N, D]`
+  # would give `[X * B * N, block_v]`. `block_v` is budgeted against those
+  # `X * B * N` rows (see `_local_tokens`); vmap does not sequence the `X`
+  # slices.
+  if activations.ndim == 4:
+    if targets.ndim == 3:
+      targets_in_axis = None
+    else:
+      targets_in_axis = 0
+    fwd_vmap = jax.vmap(
+        functools.partial(_bce_fwd_local, config),
+        in_axes=(0, None, targets_in_axis),
+    )
+    return fwd_vmap(activations, embeddings, targets)
+  return _bce_fwd_local(config, activations, embeddings, targets)
+
+
+def _bce_fwd_sharded(
+    config: BCEConfig,
+    replicated_activations: jt.Float[jt.Array, "... B N D"],
+    embeddings: jt.Float[jt.Array, "V D"],
+    targets: jt.Int[jt.Array, "... B N L"],
+) -> _FwdOut:
+  """Sharding-aware dispatcher wrapping Pallas forward in `jax.shard_map`."""
+  _check_not_partially_manual(jax.sharding.get_abstract_mesh())
+  if (
+      not config.use_pallas
+      or not config.use_pallas_fwd
+      or not _supports_pallas_sublane_gather()
+  ):
+    return _run_fwd_unsharded(
+        config, replicated_activations, embeddings, targets
+    )
+
+  mesh, act_spec = config.mesh, config.act_spec
+  if mesh is None or act_spec is None:
+    act_sh, emb_sh = _get_sharding(replicated_activations), _get_sharding(
+        embeddings
+    )
+    if isinstance(act_sh, jax.sharding.NamedSharding) and _has_non_manual_axes(
+        act_sh.mesh
+    ):
+      mesh, act_spec = act_sh.mesh, act_sh.spec
+    elif isinstance(
+        emb_sh, jax.sharding.NamedSharding
+    ) and _has_non_manual_axes(emb_sh.mesh):
+      mesh, act_spec = emb_sh.mesh, jax.sharding.PartitionSpec()
+
+  if mesh is None or act_spec is None or not _has_non_manual_axes(mesh):
+    return _run_fwd_unsharded(
+        config, replicated_activations, embeddings, targets
+    )
+
+  pad_axes = (None,) * (replicated_activations.ndim - len(act_spec))
+  full_act = tuple(act_spec) + pad_axes
+  local_act_spec = jax.sharding.PartitionSpec(*(full_act[:-1] + (None,)))
+  local_tgt_spec = (
+      local_act_spec
+      if targets.ndim == replicated_activations.ndim
+      else jax.sharding.PartitionSpec(*local_act_spec[1:])
+  )
+  rep_emb_spec = jax.sharding.PartitionSpec()
+  embeddings_rep = jax.lax.with_sharding_constraint(
+      embeddings, jax.sharding.NamedSharding(mesh, rep_emb_spec)
+  )
+  pos_out_spec = jax.sharding.PartitionSpec(*local_act_spec[:-1])
+  out_specs = (pos_out_spec,) * 5 if config.compute_metrics else pos_out_spec
+  return jax.shard_map(
+      functools.partial(_run_fwd_unsharded, config),
+      mesh=mesh,
+      in_specs=(local_act_spec, rep_emb_spec, local_tgt_spec),
+      out_specs=out_specs,
+      check_vma=False,
+  )(replicated_activations, embeddings_rep, targets)
+
+
 def _cut_binary_cross_entropy_fwd(
     config: BCEConfig,
     activations: jt.Float[jt.Array, "B N D"],
@@ -539,29 +1010,7 @@ def _cut_binary_cross_entropy_fwd(
 ]:
   """Computes forward mode of cut BCE loss."""
   replicated_activations = _replicate_hidden_dim(activations)
-  # `_bce_fwd_local` is written against a 3D `[B, N, D]` array: it unpacks
-  # exactly three dims and flattens `[B, N]` into the `N` rows of the blocked
-  # matmul. 4D `[X, B, N, D]` inputs are therefore mapped rather than reshaped
-  # to `[X * B, N, D]`, which keeps the shared-targets case (3D `[B, N, L]`
-  # alongside 4D activations) a plain `in_axes=None` instead of an explicit
-  # broadcast. The two spellings cost the same memory: vmap vectorizes, so one
-  # chunk of logits is a single `[X, B * N, block_v]` buffer rather than `X`
-  # separate `[B * N, block_v]` tiles, exactly as a reshape to `[X * B, N, D]`
-  # would give `[X * B * N, block_v]`. `block_v` is budgeted against those
-  # `X * B * N` rows (see `_local_tokens`); vmap does not sequence the `X`
-  # slices.
-  if activations.ndim == 4:
-    if targets.ndim == 3:
-      targets_in_axis = None
-    else:
-      targets_in_axis = 0
-    fwd_vmap = jax.vmap(
-        functools.partial(_bce_fwd_local, config),
-        in_axes=(0, None, targets_in_axis),
-    )
-    res = fwd_vmap(replicated_activations, embeddings, targets)
-  else:
-    res = _bce_fwd_local(config, replicated_activations, embeddings, targets)
+  res = _bce_fwd_sharded(config, replicated_activations, embeddings, targets)
   vocab_size = embeddings.shape[0]
   if isinstance(res, tuple):
     loss_y0, tp, fp, fn, tn = res
@@ -636,6 +1085,7 @@ def cut_binary_cross_entropy(
     use_pallas: bool = True,
     optimize_large_l: bool = False,
     force_bwd_block_v: bool = False,
+    use_flash_bce: bool = False,
 ) -> (
     jt.Float[jt.Array, ""]
     | tuple[jt.Float[jt.Array, ""], jt.Float[jt.Array, "... B N"]]
@@ -661,9 +1111,10 @@ def cut_binary_cross_entropy(
   and above raise a `ValueError`. Reshape or vmap over the extra leading axes
   before calling this op.
 
-  When called inside an outer ``jax.shard_map`` with ``use_pallas=True``, the
-  outer ``shard_map`` must set ``check_vma=False`` because the backward Pallas
-  kernel declares ``ShapeDtypeStruct`` outputs without ``manual_axis_type``.
+  When calling this op inside `jax.shard_map` with ``use_pallas=True``, set
+  ``check_vma=False`` on `jax.shard_map` because the Pallas forward and
+  backward kernels declare ``ShapeDtypeStruct`` outputs without
+  ``manual_axis_type``.
 
   Args:
     activations: Hidden-state outputs of shape ``[B, N, D]``, or ``[X, B, N,
@@ -684,16 +1135,31 @@ def cut_binary_cross_entropy(
     return_per_target_metrics: If True (with ``return_metrics=True``), return
       per-position TP, FP, FN, TN tensors instead of summing them to scalars.
     block_v: Vocab-axis block size. Auto-picked if omitted.
-    block_n: Sequence-axis block size for backward kernel.
+    block_n: Sequence-axis block size for the Pallas kernels. If omitted, the
+      hardware lane width (128); with ``use_flash_bce=True``, `_auto_block_n`
+      instead picks 256 or 512 on 256x256-MXU chips when that divides the
+      per-device token count, and the lane width otherwise.
     mesh: Optional mesh to use for sharding.
     act_spec: Optional partition spec for activations.
     emb_spec: Optional partition spec for embeddings.
-    use_pallas: If True, use Pallas kernels; if False, use pure JAX
+    use_pallas: If True, use Pallas TPU kernels for the backward pass (and
+      forward pass when ``use_flash_bce=True``); if False, use pure JAX
       implementation.
     optimize_large_l: If True, use the target-free vocabulary pass + sparse
       positive-target correction. Defaults to False.
     force_bwd_block_v: If True, force the backward pass to use `block_v`
       directly instead of clamping to `_max_safe_block_v`. Defaults to False.
+    use_flash_bce: If True, compute the loss with the FlashBCE kernels: a
+      Pallas forward kernel with its own VMEM budget, a backward kernel that
+      accumulates `d_activations` in VMEM, MXU-aware ``block_n`` when omitted,
+      vocabulary tiles that divide the table evenly, and a table that is read
+      without row padding. With ``optimize_large_l=True`` the positive-target
+      updates also move into the backward kernel where that is faster (see
+      `_prefers_xla_pos_correction`). The flag changes how the loss is
+      computed, not its value. It lowers the temporary HBM of the op. Its
+      speedup grows with the vocabulary; with a small vocabulary and many
+      tokens it is about as fast as the baseline. Defaults to False, which
+      runs baseline CutBCE.
 
   Returns:
     - ``loss`` if ``return_per_target_losses=False`` and
@@ -752,14 +1218,21 @@ def cut_binary_cross_entropy(
         embeddings, replicated_sharding
     )
 
+  local_n = _local_tokens(activations, mesh, act_spec)
+  local_vocab = _local_vocab(embeddings, mesh, emb_spec)
   if block_v is None:
-    block_v = _auto_block_v(
-        _local_tokens(activations, mesh, act_spec), vocab_size
-    )
+    block_v = _auto_block_v(local_n, vocab_size)
   else:
     block_v = min(block_v, vocab_size)
 
-  effective_block_n = _pallas_lane() if block_n is None else block_n
+  if block_n is None:
+    effective_block_n = (
+        _auto_block_n(local_n, activations.shape[-1])
+        if use_flash_bce
+        else _pallas_lane()
+    )
+  else:
+    effective_block_n = block_n
   config = BCEConfig(
       block_v=block_v,
       block_n=effective_block_n,
@@ -771,6 +1244,15 @@ def cut_binary_cross_entropy(
       global_vocab=vocab_size,
       optimize_large_l=optimize_large_l,
       force_bwd_block_v=force_bwd_block_v,
+      use_pallas_fwd=use_flash_bce,
+      accumulate_d_act_in_vmem=use_flash_bce,
+      fuse_bwd_pos_correction=(
+          use_flash_bce
+          and optimize_large_l
+          and not _prefers_xla_pos_correction(local_n, local_vocab)
+      ),
+      use_balanced_block_v=use_flash_bce,
+      use_sublane_vocab_alignment=use_flash_bce,
   )
 
   res = _cut_binary_cross_entropy(
@@ -844,6 +1326,96 @@ def _pallas_sublane() -> int:
   if any(d.platform == "tpu" for d in jax.devices()):
     return pltpu.get_tpu_info().num_sublanes
   return 8
+
+
+def _balanced_block_v(
+    vocab: int, max_block_v: int, alignment: int | None = None
+) -> int:
+  """Spreads `vocab` evenly over the fewest aligned blocks <= `max_block_v`."""
+  if vocab <= max_block_v:
+    return vocab
+  if alignment is None:
+    alignment = _pallas_lane()
+  v_blocks = (vocab + max_block_v - 1) // max_block_v
+  if vocab % alignment == 0:
+    tiles = vocab // alignment
+    for k in range(v_blocks, v_blocks + 4):
+      if tiles % k == 0 and (tiles // k) * alignment <= max_block_v:
+        return (tiles // k) * alignment
+  return _balanced_chunk_n(vocab, max_block_v, alignment=alignment)
+
+
+def _fwd_vocab_bytes_per_block_v(
+    padded_d: int,
+    block_n: int,
+    dtype: jax.typing.DTypeLike = jnp.float32,
+) -> int:
+  """VMEM bytes `_bce_fwd_kernel` needs per unit of `block_v`."""
+  bytes_per_element = jnp.dtype(dtype).itemsize
+  return (
+      _FWD_VOCAB_VMEM_TILES * padded_d + _FWD_LOGIT_VMEM_TILES * block_n
+  ) * bytes_per_element
+
+
+def _fwd_effective_block_v(
+    config: BCEConfig, hidden: int, vocab: int, fwd_block_n: int
+) -> tuple[int, int]:
+  """Resolves `(padded_d, block_v)` using forward's lighter VMEM inventory."""
+  lane = _pallas_lane()
+  padded_d = pl.align_to(hidden, lane)
+  vmem_budget = _pallas_vmem_budget()
+  share = (
+      _SMALL_VMEM_SHARE
+      if vmem_budget <= 32 * _BYTES_IN_MB
+      else _VOCAB_VMEM_SHARE
+  )
+  max_safe = int(vmem_budget * share) // _fwd_vocab_bytes_per_block_v(
+      padded_d, fwd_block_n
+  )
+  mxu_size = _get_mxu_size()
+  max_safe = max(mxu_size, (max_safe // mxu_size) * mxu_size)
+  capped_v = min(config.block_v, vocab, max_safe)
+  if config.use_balanced_block_v and (
+      config.block_v > max_safe
+      or (vocab > capped_v and vocab % lane == 0 and vocab % capped_v != 0)
+  ):
+    balanced_v = _balanced_block_v(vocab, capped_v, lane)
+  else:
+    balanced_v = capped_v
+  block_v = pl.align_to(balanced_v, lane)
+  return padded_d, min(block_v, pl.align_to(vocab, lane), max_safe)
+
+
+def _max_safe_fwd_chunk_n(
+    vmem_budget: int,
+    padded_d: int,
+    block_v: int,
+    fwd_block_n: int,
+    dtype: jax.typing.DTypeLike = jnp.float32,
+    labels: int = 0,
+    num_outs: int = 1,
+) -> int:
+  """Returns maximum safe `chunk_n` for `_bce_fwd_kernel`."""
+  bytes_per_element = jnp.dtype(dtype).itemsize
+  share = (
+      _SMALL_VMEM_SHARE if vmem_budget <= 32 * _BYTES_IN_MB else _TARGET_RATIO
+  )
+  vocab_bytes = (
+      _fwd_vocab_bytes_per_block_v(padded_d, fwd_block_n, dtype) * block_v
+  )
+  available = max(0, int(vmem_budget * share) - vocab_bytes)
+  num_sublanes = _pallas_sublane()
+  l_padded = (
+      max(num_sublanes, pl.align_to(labels, num_sublanes)) if labels > 0 else 0
+  )
+  bytes_per_token = (
+      _FWD_TOKEN_VMEM_TILES * padded_d * bytes_per_element
+      + l_padded * 4
+      + 2 * num_outs * num_sublanes * 4
+  )
+  lane = _pallas_lane()
+  max_safe = (available // bytes_per_token // lane) * lane
+  return max(_MIN_CHUNK_TILES * lane, max_safe)
 
 
 def _vocab_bytes_per_block_v(
@@ -933,13 +1505,69 @@ def _effective_block_v(
     block_v = pl.align_to(min(config.block_v, vocab), lane)
     return padded_d, min(block_v, pl.align_to(vocab, lane))
   max_safe = _max_safe_block_v(_pallas_vmem_budget(), padded_d, config.block_n)
-  block_v = pl.align_to(min(config.block_v, vocab, max_safe), lane)
+  capped_v = min(config.block_v, vocab, max_safe)
+  if config.use_balanced_block_v and (
+      config.block_v > max_safe
+      or (vocab > capped_v and vocab % lane == 0 and vocab % capped_v != 0)
+  ):
+    balanced_v = _balanced_block_v(vocab, capped_v, lane)
+  else:
+    balanced_v = capped_v
+  block_v = pl.align_to(balanced_v, lane)
   return padded_d, min(block_v, pl.align_to(vocab, lane), max_safe)
 
 
 def _pallas_interpret() -> bool:
   """Run Pallas in interpret mode whenever no TPU is present (dev / CI)."""
   return not any(d.platform == "tpu" for d in jax.devices())
+
+
+def _supports_pallas_sublane_gather() -> bool:
+  """Returns True on TPU v5+, which supports Pallas v5+ forward & SMEM gather.
+
+  Gates both `_bce_fwd_pallas` (2D pipelined forward kernel) and
+  SMEM-indexed sublane gathers in fused backward positive-target updates;
+  legacy TPU v3/v4 generations fall back to scan forward and post-kernel
+  positive correction.
+  """
+  if not any(d.platform == "tpu" for d in jax.devices()):
+    return False
+  return pltpu.get_tpu_info().generation >= 5
+
+
+_MIN_FUSED_POS_VOCAB_PER_TOKEN: int = 64
+
+
+def _prefers_xla_pos_correction(
+    n_tokens: int | None = None,
+    vocab_size: int | None = None,
+) -> bool:
+  """Returns True when out-of-kernel XLA positive updates beat in-kernel fusion.
+
+  On TPU 7x, the post-kernel positive correction is cheap, and doing the
+  positive updates inside the backward kernel instead makes value-and-grad
+  slower. On v5e and v6e, in-kernel fusion wins when the vocabulary is large
+  relative to the per-device token count (`vocab_size >= 64 * n_tokens`),
+  where skipping the extra HBM table pass outweighs SMEM bucketing and
+  sublane-gather work; when `vocab_size < 64 * n_tokens` (small vocabularies
+  or large per-device token counts), out-of-kernel XLA is faster. Other
+  generations have not been measured.
+
+  Args:
+    n_tokens: Optional per-device token count.
+    vocab_size: Optional vocabulary size.
+  """
+  if not any(d.platform == "tpu" for d in jax.devices()):
+    return False
+  if str(pltpu.get_tpu_info().chip_version) == "7x":
+    return True
+  if (
+      n_tokens is not None
+      and vocab_size is not None
+      and vocab_size < _MIN_FUSED_POS_VOCAB_PER_TOKEN * n_tokens
+  ):
+    return True
+  return False
 
 
 def _check_vocab_replicated_in_d(
@@ -952,7 +1580,7 @@ def _check_vocab_replicated_in_d(
     )
 
 
-def _bce_bwd_kernel(
+def _bce_bwd_kernel_cutbce(
     emb_ref: jax.Ref,  # [block_v, padded_d] VMEM
     act_ref: jax.Ref,  # [padded_n, padded_d] VMEM, resident across the grid
     tgt_ref: jax.Ref,  # [l_padded, padded_n] VMEM, resident across the grid
@@ -969,7 +1597,7 @@ def _bce_bwd_kernel(
     n_real: int,
     global_vocab: int,
 ):
-  """Pallas TPU per-shard chunked backward for BCE."""
+  """Baseline CutBCE Pallas backward kernel writing `d_act_partials` to HBM."""
   v_idx = pl.program_id(0)
 
   # Initialize accumulators in VMEM to 0
@@ -1095,7 +1723,7 @@ def _apply_bwd_pos_correction(
   )
 
 
-def _bce_bwd_pallas(
+def _bce_bwd_pallas_cutbce(
     config: BCEConfig,
     d_loss: jt.Float[jt.Array, "B N"],
     activations: jt.Float[jt.Array, "B N D"],
@@ -1106,7 +1734,7 @@ def _bce_bwd_pallas(
     jt.Float[jt.Array, "B N D"],
     jt.Float[jt.Array, "V D"],
 ]:
-  """Pallas TPU per-shard chunked backward for BCE."""
+  """Baseline CutBCE Pallas per-shard backward using `d_act_partials` + sum."""
   block_n = config.block_n
   batch, seq_len, hidden = activations.shape
   vocab = embeddings.shape[0]
@@ -1115,7 +1743,7 @@ def _bce_bwd_pallas(
   n = batch * seq_len
   n_blocks = (n + block_n - 1) // block_n
   v_blocks = (vocab + block_v - 1) // block_v
-  vocab_padded = v_blocks * block_v
+  vocab_padded = _table_hbm_rows(config, vocab, block_v, v_blocks)
   labels = 0 if config.optimize_large_l else targets.shape[-1]
 
   # Rebase global target ids onto this shard's local rows here rather than
@@ -1181,7 +1809,7 @@ def _bce_bwd_pallas(
 
   d_emb_padded, d_act_partials = pl.pallas_call(
       functools.partial(
-          _bce_bwd_kernel,
+          _bce_bwd_kernel_cutbce,
           block_v=block_v,
           block_n=block_n,
           n_blocks=n_blocks,
@@ -1250,6 +1878,370 @@ def _bce_bwd_pallas(
   return d_activations, d_emb
 
 
+def _build_bwd_pos_buckets(
+    targets_2d: jt.Int[jt.Array, "N L"],
+    vocab: int,
+    block_v: int,
+    v_blocks: int,
+) -> tuple[jt.Int[jt.Array, "B"], jt.Int[jt.Array, "M"]]:
+  """Sorts and buckets unique in-bounds positive targets per v_block tile."""
+  n, num_l = targets_2d.shape
+  safe_t, valid_pos = _unique_valid_targets(targets_2d, vocab)
+  flat_t = jnp.reshape(jnp.where(valid_pos, safe_t, vocab), (-1,)).astype(
+      jnp.int32
+  )
+  flat_tok = jnp.reshape(
+      jax.lax.broadcasted_iota(jnp.int32, (n, num_l), 0), (-1,)
+  )
+  sorted_t, sorted_tok = jax.lax.sort([flat_t, flat_tok], num_keys=1)
+  boundaries = jnp.minimum(
+      jnp.arange(v_blocks + 1, dtype=jnp.int32) * block_v, vocab
+  )
+  offsets = jnp.searchsorted(sorted_t, boundaries, side="left").astype(
+      jnp.int32
+  )
+  local_v = jnp.where(
+      sorted_t < vocab, jnp.remainder(sorted_t, block_v), 0
+  ).astype(jnp.int32)
+  packed = jnp.bitwise_or(
+      jnp.left_shift(local_v, _POS_TOKEN_BITS), sorted_tok
+  ).astype(jnp.int32)
+  padded_packed = jnp.pad(packed, (0, _POS_GROUP), constant_values=0)
+  return offsets, padded_packed
+
+
+def _sum_banks(banks: tuple[jax.Ref, ...]) -> jax.Array:
+  """Sums 1-bank or 4-bank VMEM scratch accumulators via pairwise tree add."""
+  if len(banks) == 4:
+    return (banks[0][...] + banks[1][...]) + (banks[2][...] + banks[3][...])
+  return banks[0][...]
+
+
+def _bce_bwd_kernel(
+    emb_ref: jax.Ref,
+    act_ref: jax.Ref,
+    tgt_ref: jax.Ref | None,
+    dloss_ref: jax.Ref,
+    pos_refs: tuple[jax.Ref, jax.Ref, jax.Ref] | None,
+    d_emb_ref: jax.Ref,
+    d_act_ref: jax.Ref,
+    de_banks: tuple[jax.Ref, ...],
+    da_banks: tuple[jax.Ref, ...],
+    *,
+    block_n: int,
+    block_v: int,
+    padded_d: int,
+    num_sublanes: int,
+    n_blocks: int,
+    v_blocks: int,
+    vocab: int,
+    labels: int,
+    n_real: int,
+    padded_n: int,
+    global_vocab: int,
+):
+  """Pipelined Pallas backward kernel with VMEM d_act and sparse pos fusion."""
+  v_idx = pl.program_id(0)
+
+  @pl.when(v_idx == 0)
+  def _init_d_act():
+    z_act = jnp.zeros(da_banks[0].shape, jnp.float32)
+    for b in da_banks:
+      b[...] = z_act
+
+  z_emb = jnp.zeros(de_banks[0].shape, jnp.float32)
+  for b in de_banks:
+    b[...] = z_emb
+
+  inv_vocab = 1.0 / global_vocab
+  col_ids = v_idx * block_v + jax.lax.broadcasted_iota(
+      jnp.int32, (1, block_v), 1
+  )
+  valid_v = col_ids < vocab if vocab % block_v != 0 else None
+  emb_block = (
+      jnp.where(valid_v.T, emb_ref[...], 0.0)
+      if valid_v is not None
+      else emb_ref[...]
+  )
+  local_n_iota = jax.lax.broadcasted_iota(jnp.int32, (block_n, 1), 0)
+
+  def n_loop_body(nc: jax.Array, _: None) -> None:
+    n_slice = pl.ds(nc * block_n, block_n)
+    act_sub = act_ref[n_slice, :]
+    raw_scale = (dloss_ref[0, n_slice] * inv_vocab)[:, None]
+    scale = (
+        jnp.where(nc * block_n + local_n_iota < n_real, raw_scale, 0.0)
+        if padded_n > n_real
+        else raw_scale
+    )
+
+    logits = jax.lax.dot(
+        act_sub,
+        emb_block,
+        dimension_numbers=(((1,), (1,)), ((), ())),
+        precision=jax.lax.Precision.DEFAULT,
+        preferred_element_type=jnp.float32,
+    )
+    probs = jax.nn.sigmoid(logits)
+    if labels > 0:
+      assert tgt_ref is not None
+      y_true = _match_tile_targets(
+          tgt_ref[:, n_slice], col_ids, labels, block_n
+      )
+      g = probs - y_true.astype(probs.dtype)
+    else:
+      g = probs
+    if valid_v is not None:
+      g = jnp.where(valid_v, g, 0.0)
+    deriv = scale * g
+
+    de_banks[0][...] = de_banks[0][...] + jax.lax.dot(
+        deriv.astype(act_sub.dtype),
+        act_sub,
+        dimension_numbers=(((0,), (0,)), ((), ())),
+        precision=jax.lax.Precision.DEFAULT,
+        preferred_element_type=jnp.float32,
+    )
+    da_banks[0][n_slice, :] = da_banks[0][n_slice, :] + jax.lax.dot(
+        deriv.astype(emb_block.dtype),
+        emb_block,
+        dimension_numbers=(((1,), (0,)), ((), ())),
+        precision=jax.lax.Precision.DEFAULT,
+        preferred_element_type=jnp.float32,
+    )
+
+  if n_blocks == 1:
+    n_loop_body(jnp.int32(0), None)
+  else:
+    jax.lax.fori_loop(0, n_blocks, n_loop_body, None)
+
+  if pos_refs is not None:
+    pos_offsets_ref, pos_packed_ref, pos_scale_ref = pos_refs
+    start, end = pos_offsets_ref[v_idx], pos_offsets_ref[v_idx + 1]
+    sub_iota = jax.lax.broadcasted_iota(jnp.int32, (num_sublanes, 1), 0)
+
+    def _apply_pos(
+        idx: jax.Array, valid: jax.Array | None, bank_idx: int
+    ) -> None:
+      packed_entry = pos_packed_ref[idx]
+      local_v = jnp.right_shift(packed_entry, _POS_TOKEN_BITS)
+      tok = jnp.bitwise_and(packed_entry, _POS_TOKEN_MASK)
+      raw_s = pos_scale_ref[tok]
+      s = jnp.where(valid, raw_s, 0.0) if valid is not None else raw_s
+      v_sl = pl.ds(
+          pl.multiple_of(
+              (local_v // num_sublanes) * num_sublanes, num_sublanes
+          ),
+          num_sublanes,
+      )
+      t_sl = pl.ds(
+          pl.multiple_of((tok // num_sublanes) * num_sublanes, num_sublanes),
+          num_sublanes,
+      )
+      t_eq = sub_iota == (tok % num_sublanes)
+      v_eq = sub_iota == (local_v % num_sublanes)
+      t_mask = (valid & t_eq) if valid is not None else t_eq
+      v_mask = (valid & v_eq) if valid is not None else v_eq
+      act_row = jnp.broadcast_to(
+          jnp.sum(
+              jnp.where(t_mask, act_ref[t_sl, :].astype(jnp.float32), 0.0),
+              axis=0,
+              keepdims=True,
+          ),
+          (num_sublanes, padded_d),
+      )
+      emb_row = jnp.broadcast_to(
+          jnp.sum(
+              jnp.where(v_mask, emb_ref[v_sl, :].astype(jnp.float32), 0.0),
+              axis=0,
+              keepdims=True,
+          ),
+          (num_sublanes, padded_d),
+      )
+      de_b, da_b = de_banks[bank_idx], da_banks[bank_idx]
+      de_b[v_sl, :] = de_b[v_sl, :] + jnp.where(v_eq, s * act_row, 0.0)
+      da_b[t_sl, :] = da_b[t_sl, :] + jnp.where(t_eq, s * emb_row, 0.0)
+
+    if len(de_banks) == 4:
+
+      def pos_group_body(g_idx: jax.Array, _: None) -> None:
+        base = start + g_idx * _POS_GROUP
+        for u in range(_POS_GROUP):
+          _apply_pos(base + u, base + u < end, u % len(de_banks))
+
+      jax.lax.fori_loop(
+          0,
+          (end - start + _POS_GROUP - 1) // _POS_GROUP,
+          pos_group_body,
+          None,
+      )
+    else:
+      jax.lax.fori_loop(start, end, lambda k, _: _apply_pos(k, None, 0), None)
+
+  d_emb_ref[...] = _sum_banks(de_banks).astype(d_emb_ref.dtype)
+
+  @pl.when(v_idx == v_blocks - 1)
+  def _store_d_act():
+    d_act_ref[...] = _sum_banks(da_banks).astype(d_act_ref.dtype)
+
+
+def _bce_bwd_pallas(
+    config: BCEConfig,
+    d_loss: jt.Float[jt.Array, "B N"],
+    activations: jt.Float[jt.Array, "B N D"],
+    embeddings: jt.Float[jt.Array, "V D"],
+    targets: jt.Int[jt.Array, "B N L"],
+    vocab_offset: int = 0,
+) -> tuple[
+    jt.Float[jt.Array, "B N D"],
+    jt.Float[jt.Array, "V D"],
+]:
+  """Pallas TPU per-shard chunked backward for BCE."""
+  if not config.accumulate_d_act_in_vmem:
+    return _bce_bwd_pallas_cutbce(
+        config, d_loss, activations, embeddings, targets, vocab_offset
+    )
+
+  lane = _pallas_lane()
+  num_sublanes = _pallas_sublane()
+  batch, seq_len, hidden = activations.shape
+  n = batch * seq_len
+  block_n = pl.align_to(min(config.block_n, max(n, lane)), lane)
+  if n >= lane and n % block_n != 0:
+    block_n = _select_block_n(n, block_n, lane)
+  vocab = embeddings.shape[0]
+  # Keep `config`'s `block_v` so `_bce_bwd_pallas` agrees with
+  # `_bce_bwd_pallas_chunked_n` (lowering `block_n` only shrinks logit tiles).
+  padded_d, block_v = _effective_block_v(config, hidden, vocab)
+  global_vocab = vocab if config.global_vocab is None else config.global_vocab
+  n_blocks = (n + block_n - 1) // block_n
+  v_blocks = (vocab + block_v - 1) // block_v
+  vocab_hbm = _table_hbm_rows(config, vocab, block_v, v_blocks)
+  raw_labels = targets.shape[-1]
+  labels = 0 if config.optimize_large_l else raw_labels
+
+  # Rebase global target ids onto this shard's local rows here rather than
+  # inside the kernel: under vocab sharding `vocab_offset` is a tracer, and a
+  # tracer cannot be bound into a Pallas kernel as a static argument. Ids
+  # belonging to other shards land outside [0, vocab) and simply never match.
+  targets = targets - vocab_offset
+
+  padded_n = n_blocks * block_n
+  vmem_budget = _pallas_vmem_budget()
+  # Bound combined 4-byte SMEM entries: padded_packed (n * raw_labels +
+  # _POS_GROUP), pos_offsets (v_blocks + 1), and pos_scale (padded_n).
+  smem_pos_entries = n * raw_labels + _POS_GROUP + v_blocks + 1 + padded_n
+  fuse_pos = (
+      config.fuse_bwd_pos_correction
+      and config.optimize_large_l
+      and _supports_pallas_sublane_gather()
+      and raw_labels > 0
+      and block_v <= _MAX_PACKED_DIM
+      and padded_n <= _MAX_PACKED_DIM
+      and smem_pos_entries <= _MAX_SMEM_POS_ENTRIES
+  )
+  # Use float32 for logit/accumulator VMEM budgeting even when embeddings are
+  # bf16 so 4-bank selection never undercounts float32 scratch tiles.
+  base_vmem_bytes = (
+      _vocab_bytes_per_block_v(padded_d, block_n, jnp.float32) * block_v
+      + _TOKEN_VMEM_TILES * padded_n * padded_d * 4
+  )
+  extra_4bank_bytes = 3 * (block_v + padded_n) * padded_d * 4
+  fits_4banks = fuse_pos and (base_vmem_bytes + extra_4bank_bytes) <= int(
+      vmem_budget * _POS_4BANK_VMEM_RATIO
+  )
+  pos_banks = 4 if fits_4banks else 1
+
+  activations_2d = _pad_2d(
+      jnp.reshape(activations, (n, hidden)), padded_n, hidden
+  )
+  activations_padded = _pad_2d(activations_2d, padded_n, padded_d)
+  dloss_2d = _pad_2d(jnp.reshape(d_loss, (n, 1)), padded_n, 1)
+  embeddings_padded = _pad_2d(embeddings, vocab_hbm, padded_d)
+  targets_2d = jnp.reshape(targets, (n, -1))
+  targets_padded, tgt_spec = _prepare_pallas_targets(
+      targets_2d, labels, padded_n, padded_n, num_sublanes, is_2d_grid=False
+  )
+
+  if fuse_pos:
+    pos_args = (
+        *_build_bwd_pos_buckets(targets_2d, vocab, block_v, v_blocks),
+        (-dloss_2d[:, 0] * (1.0 / global_vocab)).astype(jnp.float32),
+    )
+    pos_specs = tuple(
+        pl.BlockSpec(x.shape, lambda v: (0,), memory_space=pltpu.SMEM)
+        for x in pos_args
+    )
+  else:
+    pos_args, pos_specs = None, None
+
+  dloss_padded = jnp.transpose(dloss_2d, (1, 0)).astype(embeddings.dtype)
+  emb_vmem = pltpu.VMEM((block_v, padded_d), jnp.float32)
+  act_vmem = pltpu.VMEM((padded_n, padded_d), jnp.float32)
+
+  d_emb_padded, d_act_padded = pl.pallas_call(
+      functools.partial(
+          _bce_bwd_kernel,
+          block_n=block_n,
+          block_v=block_v,
+          padded_d=padded_d,
+          num_sublanes=num_sublanes,
+          n_blocks=n_blocks,
+          v_blocks=v_blocks,
+          vocab=vocab,
+          labels=labels,
+          n_real=n,
+          padded_n=padded_n,
+          global_vocab=global_vocab,
+      ),
+      out_shape=(
+          jax.ShapeDtypeStruct((vocab_hbm, padded_d), embeddings.dtype),
+          jax.ShapeDtypeStruct((padded_n, padded_d), activations.dtype),
+      ),
+      grid=(v_blocks,),
+      in_specs=(
+          pl.BlockSpec((block_v, padded_d), lambda v: (v, 0)),
+          pl.BlockSpec((padded_n, padded_d), lambda v: (0, 0)),
+          tgt_spec,
+          pl.BlockSpec((1, padded_n), lambda v: (0, 0)),
+          pos_specs,
+      ),
+      out_specs=(
+          pl.BlockSpec((block_v, padded_d), lambda v: (v, 0)),
+          pl.BlockSpec((padded_n, padded_d), lambda v: (0, 0)),
+      ),
+      scratch_shapes=((emb_vmem,) * pos_banks, (act_vmem,) * pos_banks),
+      compiler_params=pltpu.CompilerParams(
+          dimension_semantics=("arbitrary",),
+          vmem_limit_bytes=vmem_budget,
+      ),
+      interpret=_pallas_interpret(),
+  )(
+      embeddings_padded,
+      activations_padded,
+      targets_padded,
+      dloss_padded,
+      pos_args,
+  )
+
+  d_emb = d_emb_padded[:vocab, :hidden]
+  d_act_2d = d_act_padded[:n, :hidden]
+
+  if config.optimize_large_l and not fuse_pos:
+    d_act_2d, d_emb = _apply_bwd_pos_correction(
+        d_act_2d,
+        d_emb,
+        activations_2d[:n],
+        embeddings,
+        targets_2d,
+        dloss_2d[:n],
+        1.0 / global_vocab,
+    )
+
+  d_activations = jnp.reshape(d_act_2d, (batch, seq_len, hidden))
+  return d_activations, d_emb
+
+
 def _max_safe_chunk_n(
     vmem_budget: int,
     padded_d: int,
@@ -1306,25 +2298,30 @@ def _max_safe_chunk_n(
   return max(_MIN_CHUNK_TILES * lane, max_safe)
 
 
-def _balanced_chunk_n(n: int, max_chunk_n: int) -> int:
-  """Spreads `n` tokens evenly over the fewest chunks that fit in VMEM.
+def _balanced_chunk_n(
+    n: int, max_chunk_n: int, alignment: int | None = None
+) -> int:
+  """Spreads `n` elements evenly over the fewest chunks <= `max_chunk_n`.
 
   `max_chunk_n` is a VMEM ceiling, not a target. Running at the ceiling pads
   `n` up to a multiple of it and can waste close to a full chunk of compute:
   N=65536 against a 48768 ceiling processes 97536 rows, ~49% overhead, which
   measured ~46% slower end-to-end than an evenly balanced split. Dividing the
   tokens across the same number of chunks stays inside the budget while
-  keeping total padding below one vector lane per chunk.
+  keeping total padding below one alignment unit per chunk.
 
   Args:
-    n: Total number of tokens (``batch * seq_len``).
+    n: Total number of elements (tokens or vocab rows).
     max_chunk_n: Largest chunk the VMEM budget allows.
+    alignment: Alignment unit; defaults to `_pallas_lane()`.
 
   Returns:
-    A lane-aligned chunk size no larger than `max_chunk_n`.
+    An aligned chunk size no larger than `max_chunk_n`.
   """
+  if alignment is None:
+    alignment = _pallas_lane()
   n_chunks = (n + max_chunk_n - 1) // max_chunk_n
-  balanced = pl.align_to((n + n_chunks - 1) // n_chunks, _pallas_lane())
+  balanced = pl.align_to((n + n_chunks - 1) // n_chunks, alignment)
   return min(max_chunk_n, balanced)
 
 

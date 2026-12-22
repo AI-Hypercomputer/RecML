@@ -13,6 +13,7 @@
 # limitations under the License.
 """Tests for binary_cross_entropy_ops."""
 
+import types
 from unittest import mock
 
 from absl import logging
@@ -1391,6 +1392,569 @@ class BinaryCrossEntropyOpsTest(parameterized.TestCase):
           out_specs=P('dp'),
           check_vma=False,
       )(activations, targets)
+
+  def test_supports_pallas_sublane_gather(self):
+    cpu_dev = types.SimpleNamespace(platform='cpu')
+    tpu_dev = types.SimpleNamespace(platform='tpu')
+    with mock.patch.object(
+        jax, 'devices', autospec=True, return_value=[cpu_dev]
+    ):
+      self.assertFalse(
+          binary_cross_entropy_ops._supports_pallas_sublane_gather()
+      )
+    for generation, expected in ((3, False), (4, False), (5, True), (6, True)):
+      fake_info = types.SimpleNamespace(generation=generation)
+      with (
+          mock.patch.object(
+              jax, 'devices', autospec=True, return_value=[tpu_dev]
+          ),
+          mock.patch.object(
+              pltpu, 'get_tpu_info', autospec=True, return_value=fake_info
+          ),
+      ):
+        self.assertEqual(
+            binary_cross_entropy_ops._supports_pallas_sublane_gather(),
+            expected,
+        )
+
+  def test_prefers_xla_pos_correction_chip_and_shape(self):
+    cpu_dev = types.SimpleNamespace(platform='cpu')
+    tpu_dev = types.SimpleNamespace(platform='tpu')
+    with mock.patch.object(
+        jax, 'devices', autospec=True, return_value=[cpu_dev]
+    ):
+      self.assertFalse(binary_cross_entropy_ops._prefers_xla_pos_correction())
+      self.assertFalse(
+          binary_cross_entropy_ops._prefers_xla_pos_correction(16_384, 100_000)
+      )
+    for chip_version, expected in (
+        ('v5e', False),
+        ('v6e', False),
+        ('7x', True),
+    ):
+      fake_info = types.SimpleNamespace(chip_version=chip_version)
+      with (
+          mock.patch.object(
+              jax, 'devices', autospec=True, return_value=[tpu_dev]
+          ),
+          mock.patch.object(
+              pltpu, 'get_tpu_info', autospec=True, return_value=fake_info
+          ),
+      ):
+        self.assertEqual(
+            binary_cross_entropy_ops._prefers_xla_pos_correction(), expected
+        )
+        # Small vocab / large token count prefers XLA on all measured chips.
+        self.assertTrue(
+            binary_cross_entropy_ops._prefers_xla_pos_correction(
+                16_384, 100_000
+            )
+        )
+        # Large vocab relative to token count uses fused updates on v5e/v6e.
+        self.assertEqual(
+            binary_cross_entropy_ops._prefers_xla_pos_correction(
+                1_280, 121_088
+            ),
+            expected,
+        )
+
+  def test_balanced_block_v(self):
+    for vocab in (121_088, 99_072):
+      self.assertEqual(
+          binary_cross_entropy_ops._balanced_block_v(vocab, 6144, 128), 5504
+      )
+
+  def test_auto_block_n(self):
+    with (
+        mock.patch.object(
+            binary_cross_entropy_ops, '_pallas_lane', return_value=128
+        ),
+        mock.patch.object(
+            binary_cross_entropy_ops,
+            '_pallas_vmem_budget',
+            return_value=112 * 1024 * 1024,
+        ),
+        mock.patch.object(
+            binary_cross_entropy_ops, '_get_mxu_size', return_value=128
+        ),
+    ):
+      # 128x128 MXU chips (e.g. v5e) stay at lane width.
+      self.assertEqual(binary_cross_entropy_ops._auto_block_n(1280, 256), 128)
+      self.assertEqual(binary_cross_entropy_ops._auto_block_n(1024, 128), 128)
+
+    with (
+        mock.patch.object(
+            binary_cross_entropy_ops, '_pallas_lane', return_value=128
+        ),
+        mock.patch.object(
+            binary_cross_entropy_ops,
+            '_pallas_vmem_budget',
+            return_value=112 * 1024 * 1024,
+        ),
+        mock.patch.object(
+            binary_cross_entropy_ops, '_get_mxu_size', return_value=256
+        ),
+    ):
+      self.assertEqual(binary_cross_entropy_ops._auto_block_n(1024, 128), 512)
+      self.assertEqual(binary_cross_entropy_ops._auto_block_n(1280, 256), 256)
+      self.assertEqual(binary_cross_entropy_ops._auto_block_n(640, 256), 128)
+
+    with (
+        mock.patch.object(
+            binary_cross_entropy_ops, '_pallas_lane', return_value=128
+        ),
+        mock.patch.object(
+            binary_cross_entropy_ops,
+            '_pallas_vmem_budget',
+            return_value=16 * 1024 * 1024,
+        ),
+        mock.patch.object(
+            binary_cross_entropy_ops, '_get_mxu_size', return_value=256
+        ),
+    ):
+      self.assertEqual(binary_cross_entropy_ops._auto_block_n(1024, 128), 128)
+
+  def test_bce_config_fuse_pos_requires_vmem_d_act(self):
+    with self.assertRaisesRegex(ValueError, 'accumulate_d_act_in_vmem'):
+      binary_cross_entropy_ops.BCEConfig(
+          block_v=256,
+          accumulate_d_act_in_vmem=False,
+          fuse_bwd_pos_correction=True,
+      )
+
+  def test_backward_block_n_fallback_keeps_config_block_v(self):
+    """`_bce_bwd_pallas` must size `block_v` with the configured `block_n`."""
+    seen_configs = []
+    orig_eff = binary_cross_entropy_ops._effective_block_v
+
+    def spy_eff(cfg, hidden, vocab):
+      seen_configs.append(cfg.block_n)
+      return orig_eff(cfg, hidden, vocab)
+
+    k_act, k_emb, k_tgt = jax.random.split(jax.random.PRNGKey(7), 3)
+    # n=640 with explicit block_n=256 triggers block_n fallback to 128 inside
+    # `_bce_bwd_pallas`, while `_effective_block_v` must still see block_n=256.
+    activations = jax.random.normal(k_act, (5, 128, 64))
+    embeddings = jax.random.normal(k_emb, (512, 64))
+    targets = jax.random.randint(k_tgt, (5, 128, 4), 0, 512)
+
+    with (
+        mock.patch.object(
+            binary_cross_entropy_ops, '_effective_block_v', side_effect=spy_eff
+        ),
+        mock.patch.object(
+            binary_cross_entropy_ops,
+            '_select_block_n',
+            wraps=binary_cross_entropy_ops._select_block_n,
+        ) as mock_select_block_n,
+    ):
+      def loss_fn(a, e):
+        return binary_cross_entropy_ops.cut_binary_cross_entropy(
+            a,
+            e,
+            targets,
+            block_v=256,
+            block_n=256,
+            use_pallas=True,
+            use_flash_bce=True,
+        )
+
+      d_act, d_emb = jax.jit(jax.grad(loss_fn, argnums=(0, 1)))(
+          activations, embeddings
+      )
+
+    self.assertTrue(all(bn == 256 for bn in seen_configs), seen_configs)
+    # The backward kernel must re-tile the 640 tokens rather than pad them to
+    # the next multiple of 256.
+    mock_select_block_n.assert_any_call(
+        640, 256, binary_cross_entropy_ops._pallas_lane()
+    )
+    def ref_fn(a, e):
+      return binary_cross_entropy_ops.cut_binary_cross_entropy(
+          a, e, targets, block_v=256, block_n=256, use_pallas=False
+      )
+
+    ref_act, ref_emb = jax.jit(jax.grad(ref_fn, argnums=(0, 1)))(
+        activations, embeddings
+    )
+    np.testing.assert_allclose(d_act, ref_act, atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(d_emb, ref_emb, atol=1e-5, rtol=1e-5)
+
+  def test_chunked_backward_keeps_chunk_block_v(self):
+    """Each chunk's kernel must use the `block_v` the chunk size assumed."""
+    config = binary_cross_entropy_ops.BCEConfig(
+        block_v=11_008,
+        block_n=256,
+        global_vocab=121_088,
+        accumulate_d_act_in_vmem=True,
+    )
+    block_vs = []
+    effective_block_v = binary_cross_entropy_ops._effective_block_v
+
+    def record(*args):
+      out = effective_block_v(*args)
+      block_vs.append(out[1])
+      return out
+
+    # Two chunks of 640 tokens: 640 is not a multiple of `block_n=256`, so each
+    # chunk's kernel lowers `block_n` to 128.
+    with (
+        mock.patch.object(
+            binary_cross_entropy_ops, '_max_safe_chunk_n', return_value=640
+        ),
+        mock.patch.object(
+            binary_cross_entropy_ops,
+            '_effective_block_v',
+            autospec=True,
+            side_effect=record,
+        ),
+    ):
+      jax.jit(
+          lambda *xs: binary_cross_entropy_ops._bce_bwd_pallas_chunked_n(
+              config, *xs
+          )
+      ).lower(
+          jax.ShapeDtypeStruct((2, 640), jnp.float32),
+          jax.ShapeDtypeStruct((2, 640, 256), jnp.float32),
+          jax.ShapeDtypeStruct((121_088, 256), jnp.float32),
+          jax.ShapeDtypeStruct((2, 640, 4), jnp.int32),
+      )
+
+    self.assertGreater(len(block_vs), 1)
+    self.assertLen(set(block_vs), 1, block_vs)
+
+  def test_vmem_pos_fusion_and_pallas_fwd_parity(self):
+    k_act, k_emb, k_tgt, k_mask = jax.random.split(jax.random.PRNGKey(2026), 4)
+    activations = jax.random.normal(k_act, (24, 100, 96))
+    embeddings = jax.random.normal(k_emb, (1003, 96))
+    raw_targets = jax.random.randint(k_tgt, (24, 100, 16), 0, 1003)
+    targets = jnp.where(
+        jax.random.bernoulli(k_mask, 0.7, raw_targets.shape), raw_targets, -1
+    )
+    targets = targets.at[0, 0, :].set(-1).at[1, 2, :4].set(1002)
+
+    def run_op(
+        a: jax.Array,
+        e: jax.Array,
+        *,
+        use_pallas: bool,
+        opt_l: bool,
+        metrics: bool = False,
+        flash_flags: bool = False,
+    ) -> jax.Array | tuple[jax.Array, ...]:
+      return binary_cross_entropy_ops.cut_binary_cross_entropy(
+          a,
+          e,
+          targets,
+          block_v=256,
+          block_n=128,
+          return_metrics=metrics,
+          use_pallas=use_pallas,
+          optimize_large_l=opt_l,
+          use_flash_bce=flash_flags,
+      )
+
+    ref_outs = jax.jit(
+        lambda: run_op(
+            activations, embeddings, use_pallas=False, opt_l=False, metrics=True
+        )
+    )()
+    jax_opt = jax.jit(
+        lambda: run_op(
+            activations, embeddings, use_pallas=False, opt_l=True, metrics=True
+        )
+    )()
+    pallas_noopt = jax.jit(
+        lambda: run_op(
+            activations,
+            embeddings,
+            use_pallas=True,
+            opt_l=False,
+            metrics=True,
+            flash_flags=True,
+        )
+    )()
+    pallas_opt_outs = jax.jit(
+        lambda: run_op(
+            activations,
+            embeddings,
+            use_pallas=True,
+            opt_l=True,
+            metrics=True,
+            flash_flags=True,
+        )
+    )()
+    for lhs, rhs in ((pallas_noopt, ref_outs), (pallas_opt_outs, jax_opt)):
+      for got, exp in zip(lhs, rhs):
+        np.testing.assert_allclose(got, exp, atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(
+        pallas_opt_outs[0], ref_outs[0], atol=1e-5, rtol=1e-5
+    )
+    # TP counts positive logits, which `optimize_large_l=True` computes with an
+    # `einsum` and `optimize_large_l=False` with the tiled matmul. A logit near
+    # zero can get a different sign from the two, so the counts may differ by a
+    # couple of positions. This does not depend on the fused kernels.
+    np.testing.assert_allclose(
+        pallas_opt_outs[1], ref_outs[1], atol=2.0, rtol=1e-3
+    )
+
+    def grad_fn(pallas: bool, opt: bool, flash_flags: bool):
+      def loss_fn(a, e):
+        return run_op(
+            a, e, use_pallas=pallas, opt_l=opt, flash_flags=flash_flags
+        )
+
+      return jax.jit(jax.grad(loss_fn, argnums=(0, 1)))(activations, embeddings)
+
+    ref_grads = grad_fn(False, False, False)
+    base_pallas_grads = grad_fn(True, True, False)
+    pallas_opt_grads = grad_fn(True, True, True)
+    for got, exp in zip(base_pallas_grads, ref_grads):
+      np.testing.assert_allclose(got, exp, atol=1e-5, rtol=1e-5)
+    for got, exp in zip(pallas_opt_grads, ref_grads):
+      np.testing.assert_allclose(got, exp, atol=1e-5, rtol=1e-5)
+
+    # Explicitly exercise in-kernel SMEM-bucketed VMEM positive-target fusion
+    # (`fuse_bwd_pos_correction=True`), which `_prefers_xla_pos_correction`
+    # otherwise disables for this small vocab (1003 < 64 * 2400) and on TPU 7x.
+    fused_pos_cfg = binary_cross_entropy_ops.BCEConfig(
+        block_v=256,
+        block_n=128,
+        compute_metrics=False,
+        use_pallas=True,
+        global_vocab=1003,
+        optimize_large_l=True,
+        use_pallas_fwd=True,
+        accumulate_d_act_in_vmem=True,
+        fuse_bwd_pos_correction=True,
+        use_balanced_block_v=True,
+        use_sublane_vocab_alignment=True,
+    )
+    weight_sum = np.prod(activations.shape[:-1])
+    fused_pos_grads = jax.jit(
+        jax.grad(
+            lambda a, e: jnp.sum(
+                binary_cross_entropy_ops._cut_binary_cross_entropy(
+                    fused_pos_cfg, a, e, targets
+                )
+            )
+            / (weight_sum + binary_cross_entropy_ops.EPS),
+            argnums=(0, 1),
+        )
+    )(activations, embeddings)
+    for got, exp in zip(fused_pos_grads, ref_grads):
+      np.testing.assert_allclose(got, exp, atol=1e-5, rtol=1e-5)
+
+  def test_max_safe_fwd_chunk_n_accounts_for_targets_and_outputs(self):
+    vmem_budget = 112 * 1024 * 1024
+    padded_d = 128
+    block_v = 2048
+    fwd_block_n = 512
+    chunk_n_no_labels = binary_cross_entropy_ops._max_safe_fwd_chunk_n(
+        vmem_budget, padded_d, block_v, fwd_block_n, labels=0, num_outs=1
+    )
+    chunk_n_with_labels = binary_cross_entropy_ops._max_safe_fwd_chunk_n(
+        vmem_budget, padded_d, block_v, fwd_block_n, labels=64, num_outs=5
+    )
+    self.assertLess(chunk_n_with_labels, chunk_n_no_labels)
+    num_sublanes = binary_cross_entropy_ops._pallas_sublane()
+    vocab_bytes = (
+        binary_cross_entropy_ops._fwd_vocab_bytes_per_block_v(
+            padded_d, fwd_block_n
+        )
+        * block_v
+    )
+    live_bytes = vocab_bytes + chunk_n_with_labels * (
+        padded_d * 4 + 64 * 4 + 2 * 5 * num_sublanes * 4
+    )
+    self.assertLessEqual(live_bytes, vmem_budget)
+
+  def test_bce_fwd_sharded_bypasses_shard_map_when_use_pallas_fwd_false(self):
+    config = binary_cross_entropy_ops.BCEConfig(
+        block_v=16, use_pallas=True, use_pallas_fwd=False
+    )
+    activations = jnp.ones((2, 4, 8), dtype=jnp.float32)
+    embeddings = jnp.ones((16, 8), dtype=jnp.float32)
+    targets = jnp.zeros((2, 4, 2), dtype=jnp.int32)
+    with (
+        mock.patch.object(
+            binary_cross_entropy_ops,
+            '_supports_pallas_sublane_gather',
+            return_value=True,
+        ),
+        mock.patch.object(
+            binary_cross_entropy_ops,
+            '_run_fwd_unsharded',
+            wraps=binary_cross_entropy_ops._run_fwd_unsharded,
+        ) as mock_unsharded,
+        mock.patch.object(
+            jax, 'shard_map', side_effect=AssertionError('unexpected shard_map')
+        ),
+    ):
+      out = binary_cross_entropy_ops._bce_fwd_sharded(
+          config, activations, embeddings, targets
+      )
+      mock_unsharded.assert_called_once()
+      self.assertEqual(out.shape, (2, 4))
+
+
+class FlashBCEOpsTest(BinaryCrossEntropyOpsTest):
+  """Runs every test above with `use_flash_bce=True` unless a test sets it."""
+
+  def setUp(self):
+    super().setUp()
+    cut_bce = binary_cross_entropy_ops.cut_binary_cross_entropy
+
+    def flash_bce(*args, **kwargs):
+      kwargs.setdefault('use_flash_bce', True)
+      return cut_bce(*args, **kwargs)
+
+    self.enter_context(
+        mock.patch.object(
+            binary_cross_entropy_ops, 'cut_binary_cross_entropy', flash_bce
+        )
+    )
+
+
+class UseFlashBCEFlagTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      ('default', {}, False, False),
+      ('off', {'use_flash_bce': False}, False, False),
+      ('on', {'use_flash_bce': True}, False, True),
+      ('on_tpu_7x', {'use_flash_bce': True}, True, True),
+  )
+  def test_flag_selects_baseline_or_flash_kernels(
+      self, flag_kwargs, prefers_xla_pos_correction, expected
+  ):
+    with (
+        mock.patch.object(
+            binary_cross_entropy_ops,
+            '_prefers_xla_pos_correction',
+            return_value=prefers_xla_pos_correction,
+        ),
+        mock.patch.object(
+            binary_cross_entropy_ops,
+            '_cut_binary_cross_entropy',
+            wraps=binary_cross_entropy_ops._cut_binary_cross_entropy,
+        ) as mock_impl,
+    ):
+      binary_cross_entropy_ops.cut_binary_cross_entropy(
+          jnp.ones((2, 4, 8), dtype=jnp.float32),
+          jnp.ones((16, 8), dtype=jnp.float32),
+          jnp.zeros((2, 4, 2), dtype=jnp.int32),
+          use_pallas=False,
+          optimize_large_l=True,
+          **flag_kwargs,
+      )
+
+    config = mock_impl.call_args.args[0]
+    expected_block_n = (
+        binary_cross_entropy_ops._auto_block_n(
+            binary_cross_entropy_ops._local_tokens(
+                jnp.ones((2, 4, 8), dtype=jnp.float32)
+            ),
+            8,
+        )
+        if expected
+        else binary_cross_entropy_ops._pallas_lane()
+    )
+    self.assertEqual(
+        {
+            'block_n': config.block_n,
+            'use_pallas_fwd': config.use_pallas_fwd,
+            'accumulate_d_act_in_vmem': config.accumulate_d_act_in_vmem,
+            'fuse_bwd_pos_correction': config.fuse_bwd_pos_correction,
+            'use_balanced_block_v': config.use_balanced_block_v,
+            'use_sublane_vocab_alignment': config.use_sublane_vocab_alignment,
+        },
+        {
+            'block_n': expected_block_n,
+            'use_pallas_fwd': expected,
+            'accumulate_d_act_in_vmem': expected,
+            'fuse_bwd_pos_correction': (
+                expected and not prefers_xla_pos_correction
+            ),
+            'use_balanced_block_v': expected,
+            'use_sublane_vocab_alignment': expected,
+        },
+    )
+
+  def test_table_hbm_rows(self):
+    flash = binary_cross_entropy_ops.BCEConfig(
+        block_v=4096, use_sublane_vocab_alignment=True
+    )
+    baseline = binary_cross_entropy_ops.BCEConfig(block_v=4096)
+    with mock.patch.object(
+        binary_cross_entropy_ops, '_pallas_interpret', return_value=False
+    ):
+      # 876,939 is not a multiple of the 8 sublanes: no rows are added.
+      self.assertEqual(
+          binary_cross_entropy_ops._table_hbm_rows(flash, 876_939, 4096, 215),
+          876_939,
+      )
+      # A table smaller than one tile is padded to the tile.
+      self.assertEqual(
+          binary_cross_entropy_ops._table_hbm_rows(flash, 1000, 4096, 1), 4096
+      )
+      self.assertEqual(
+          binary_cross_entropy_ops._table_hbm_rows(
+              baseline, 876_939, 4096, 215
+          ),
+          215 * 4096,
+      )
+    with mock.patch.object(
+        binary_cross_entropy_ops, '_pallas_interpret', return_value=True
+    ):
+      self.assertEqual(
+          binary_cross_entropy_ops._table_hbm_rows(flash, 876_939, 4096, 215),
+          215 * 4096,
+      )
+
+  def test_flag_does_not_copy_a_table_with_unaligned_rows_on_tpu(self):
+    if jax.devices()[0].platform != 'tpu':
+      self.skipTest('Skipping TPU test.')
+    if pltpu.get_tpu_info().generation < 5:
+      self.skipTest('Temporary HBM was only measured on v5e, v6e and TPU 7x.')
+
+    vocab_size, hidden = 100_003, 256  # Not a multiple of 8 rows.
+    k_act, k_emb, k_tgt = jax.random.split(jax.random.PRNGKey(7), 3)
+    activations = jax.random.normal(k_act, (8, 256, hidden), dtype=jnp.float32)
+    embeddings = 0.05 * jax.random.normal(
+        k_emb, (vocab_size, hidden), dtype=jnp.float32
+    )
+    targets = jax.random.randint(k_tgt, (8, 256, 8), 0, vocab_size)
+    # The last rows of the table are positives, too.
+    targets = targets.at[0, 0, :].set(vocab_size - 1 - jnp.arange(8))
+
+    def make_fn(use_flash_bce: bool):
+      def loss_fn(a, e):
+        return jnp.sum(
+            binary_cross_entropy_ops.cut_binary_cross_entropy(
+                a,
+                e,
+                targets,
+                block_v=4096,
+                use_pallas=True,
+                optimize_large_l=True,
+                use_flash_bce=use_flash_bce,
+            )
+        )
+
+      return jax.jit(jax.value_and_grad(loss_fn, argnums=(0, 1)))
+
+    compiled = make_fn(True).lower(activations, embeddings).compile()
+    memory = compiled.memory_analysis()
+    self.assertIsNotNone(memory)
+    table_bytes = vocab_size * hidden * 4
+    # Measured: 5 MB (v5e), 34 MB (v6e, TPU 7x). A copy of the table is 102 MB.
+    self.assertLess(memory.temp_size_in_bytes, table_bytes // 2)
+
+    loss, grads = compiled(activations, embeddings)
+    expected_loss, expected_grads = make_fn(False)(activations, embeddings)
+    np.testing.assert_allclose(loss, expected_loss, rtol=1e-5)
+    for got, exp in zip(grads, expected_grads):
+      np.testing.assert_allclose(got, exp, rtol=1e-4, atol=1e-7)
 
 
 if __name__ == '__main__':
