@@ -2357,5 +2357,163 @@ class FlashBCEActiveRowCompactionTest(parameterized.TestCase):
     np.testing.assert_allclose(got_de, ref_de, rtol=1e-4, atol=1e-5)
 
 
+class CutBceOptimizationEdgeCasesTest(parameterized.TestCase):
+  """Regression tests for CutBCE forward tail splitting and backward tiling."""
+
+  @parameterized.named_parameters(
+      # Unaligned padded_n > n (both 128- and 256-aligned padded_n) catches the
+      # double-padding bug on targets/dloss and verifies MXU-256 inner tiling.
+      ('padded_n_128_opt_l_false', 1, 70, 128, 300, 128, 4, False),
+      ('padded_n_128_opt_l_true', 1, 70, 128, 300, 128, 4, True),
+      ('padded_n_256_mxu_promo_false', 1, 200, 128, 300, 128, 4, False),
+      ('padded_n_256_mxu_promo_true', 1, 200, 128, 300, 128, 4, True),
+      ('exact_vocab_exact_n_256', 2, 128, 128, 512, 256, 4, True),
+      ('zero_labels_unaligned_vocab', 2, 128, 128, 311, 128, 0, False),
+  )
+  def test_cut_bce_padded_n_and_tail_grad_parity(
+      self,
+      batch,
+      seq_len,
+      hidden_dim,
+      vocab_size,
+      block_v,
+      num_labels,
+      optimize_large_l,
+  ):
+    """Verifies forward and d_act/d_emb gradients on unaligned N and V."""
+    key_act, key_emb, key_tgt, key_w = jax.random.split(
+        jax.random.PRNGKey(9), 4
+    )
+    activations = jax.random.normal(key_act, (batch, seq_len, hidden_dim)) * 0.2
+    embeddings = jax.random.normal(key_emb, (vocab_size, hidden_dim)) * 0.2
+    targets = jax.random.randint(
+        key_tgt, (batch, seq_len, num_labels), 0, vocab_size, dtype=jnp.int32
+    )
+    weights = jax.random.uniform(
+        key_w, (batch, seq_len), minval=0.1, maxval=2.0
+    )
+
+    def ref_loss(a, e):
+      logits = jnp.matmul(a, e.T)
+      loss_zero = jnp.maximum(logits, 0.0) + jnp.log1p(
+          jnp.exp(-jnp.abs(logits))
+      )
+      if num_labels > 0:
+        one_hot = jax.nn.one_hot(targets, vocab_size, axis=-1)
+        multi_hot = jnp.max(one_hot, axis=-2)
+        per_class = loss_zero - multi_hot * logits
+      else:
+        per_class = loss_zero
+      per_pos = jnp.mean(per_class, axis=-1)
+      return jnp.sum(per_pos * weights) / (jnp.sum(weights) + 1e-8)
+
+    def opt_loss(a, e):
+      return binary_cross_entropy_ops.cut_binary_cross_entropy(
+          a,
+          e,
+          targets,
+          weights=weights,
+          block_v=block_v,
+          block_n=128,
+          optimize_large_l=optimize_large_l,
+          use_pallas=True,
+          use_flash_bce=False,
+      )
+
+    ref_val, (ref_da, ref_de) = jax.jit(
+        jax.value_and_grad(ref_loss, argnums=(0, 1))
+    )(activations, embeddings)
+    opt_val, (opt_da, opt_de) = jax.jit(
+        jax.value_and_grad(opt_loss, argnums=(0, 1))
+    )(activations, embeddings)
+
+    self.assertEqual(opt_val.dtype, ref_val.dtype)
+    self.assertEqual(opt_da.dtype, activations.dtype)
+    self.assertEqual(opt_de.dtype, embeddings.dtype)
+    np.testing.assert_allclose(opt_val, ref_val, rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(opt_da, ref_da, rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(opt_de, ref_de, rtol=1e-4, atol=1e-5)
+
+  def test_cut_bce_bfloat16_and_x64_and_symbolic_export(self):
+    """Verifies bfloat16 dtype preservation, x64 safety, and symbolic export."""
+    key_act, key_emb, key_tgt = jax.random.split(jax.random.PRNGKey(23), 3)
+    act_f32 = jax.random.normal(key_act, (2, 128, 128), dtype=jnp.float32) * 0.2
+    emb_f32 = jax.random.normal(key_emb, (300, 128), dtype=jnp.float32) * 0.2
+    tgt = jax.random.randint(key_tgt, (2, 128, 4), 0, 300, dtype=jnp.int32)
+
+    act_bf16 = act_f32.astype(jnp.bfloat16)
+    emb_bf16 = emb_f32.astype(jnp.bfloat16)
+
+    def loss_fn(a, e, t):
+      return binary_cross_entropy_ops.cut_binary_cross_entropy(
+          a,
+          e,
+          t,
+          block_v=128,
+          block_n=128,
+          optimize_large_l=True,
+          use_pallas=False,
+          use_flash_bce=False,
+      )
+
+    ref_val, (ref_da, ref_de) = jax.jit(
+        jax.value_and_grad(lambda a, e: _keras_bce(a, e, tgt)[0], (0, 1))
+    )(act_f32, emb_f32)
+    bf_val, (bf_da, bf_de) = jax.jit(
+        jax.value_and_grad(lambda a, e: loss_fn(a, e, tgt), (0, 1))
+    )(act_bf16, emb_bf16)
+
+    self.assertEqual(bf_da.dtype, jnp.bfloat16)
+    self.assertEqual(bf_de.dtype, jnp.bfloat16)
+    np.testing.assert_allclose(bf_val, ref_val, rtol=2e-2, atol=2e-2)
+    np.testing.assert_allclose(
+        bf_da.astype(jnp.float32), ref_da, rtol=3e-2, atol=1e-3
+    )
+    np.testing.assert_allclose(
+        bf_de.astype(jnp.float32), ref_de, rtol=3e-2, atol=1e-3
+    )
+
+    # Verify x64 mode works cleanly on the pure-JAX forward path.
+    with jax.enable_x64(True):
+      x64_val = jax.jit(
+          lambda a, e: binary_cross_entropy_ops.cut_binary_cross_entropy(
+              a,
+              e,
+              tgt,
+              block_v=128,
+              optimize_large_l=True,
+              use_pallas=False,
+              use_flash_bce=False,
+          )
+      )(act_f32, emb_f32)
+      np.testing.assert_allclose(x64_val, ref_val, rtol=1e-4, atol=1e-5)
+
+    # Verify jax.export with symbolic batch dimension traces cleanly through
+    # `_bce_fwd_local` (full_blocks + static remainder tail).
+    b_sym = jax.export.symbolic_shape('b')[0]
+    cfg = binary_cross_entropy_ops.BCEConfig(
+        block_v=128,
+        block_n=128,
+        optimize_large_l=True,
+        use_pallas=False,
+        compute_metrics=False,
+    )
+    exported = jax.export.export(
+        jax.jit(
+            lambda a, e, t: jnp.mean(
+                binary_cross_entropy_ops._bce_fwd_local(cfg, a, e, t)
+                / e.shape[0]
+            )
+        )
+    )(
+        jax.ShapeDtypeStruct((b_sym, 128, 128), jnp.float32),
+        jax.ShapeDtypeStruct((300, 128), jnp.float32),
+        jax.ShapeDtypeStruct((b_sym, 128, 4), jnp.int32),
+    )
+    np.testing.assert_allclose(
+        exported.call(act_f32, emb_f32, tgt), ref_val, rtol=1e-4, atol=1e-5
+    )
+
+
 if __name__ == '__main__':
   absltest.main()
