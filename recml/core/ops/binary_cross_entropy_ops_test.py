@@ -1825,13 +1825,18 @@ class UseFlashBCEFlagTest(parameterized.TestCase):
       ('on_tpu_7x', {'use_flash_bce': True}, True, True),
   )
   def test_flag_selects_baseline_or_flash_kernels(
-      self, flag_kwargs, prefers_xla_pos_correction, expected
+      self, flag_kwargs, on_tpu_7x, expected
   ):
     with (
         mock.patch.object(
             binary_cross_entropy_ops,
             '_prefers_xla_pos_correction',
-            return_value=prefers_xla_pos_correction,
+            return_value=on_tpu_7x,
+        ),
+        mock.patch.object(
+            binary_cross_entropy_ops,
+            '_prefers_uncompacted_rows',
+            return_value=on_tpu_7x,
         ),
         mock.patch.object(
             binary_cross_entropy_ops,
@@ -1867,16 +1872,16 @@ class UseFlashBCEFlagTest(parameterized.TestCase):
             'fuse_bwd_pos_correction': config.fuse_bwd_pos_correction,
             'use_balanced_block_v': config.use_balanced_block_v,
             'use_sublane_vocab_alignment': config.use_sublane_vocab_alignment,
+            'compact_active_rows': config.compact_active_rows,
         },
         {
             'block_n': expected_block_n,
             'use_pallas_fwd': expected,
             'accumulate_d_act_in_vmem': expected,
-            'fuse_bwd_pos_correction': (
-                expected and not prefers_xla_pos_correction
-            ),
+            'fuse_bwd_pos_correction': expected and not on_tpu_7x,
             'use_balanced_block_v': expected,
             'use_sublane_vocab_alignment': expected,
+            'compact_active_rows': expected and not on_tpu_7x,
         },
     )
 
@@ -1955,6 +1960,401 @@ class UseFlashBCEFlagTest(parameterized.TestCase):
     np.testing.assert_allclose(loss, expected_loss, rtol=1e-5)
     for got, exp in zip(grads, expected_grads):
       np.testing.assert_allclose(got, exp, rtol=1e-4, atol=1e-7)
+
+
+class FlashBCEActiveRowCompactionTest(parameterized.TestCase):
+
+  def test_prefers_uncompacted_rows_only_on_tpu_7x(self):
+    cpu_dev = types.SimpleNamespace(platform='cpu')
+    tpu_dev = types.SimpleNamespace(platform='tpu')
+    with mock.patch.object(
+        jax, 'devices', autospec=True, return_value=[cpu_dev]
+    ):
+      self.assertFalse(binary_cross_entropy_ops._prefers_uncompacted_rows())
+    for chip_version, expected in (
+        ('v5e', False),
+        ('v6e', False),
+        ('7x', True),
+    ):
+      fake_info = types.SimpleNamespace(chip_version=chip_version)
+      with (
+          mock.patch.object(
+              jax, 'devices', autospec=True, return_value=[tpu_dev]
+          ),
+          mock.patch.object(
+              pltpu, 'get_tpu_info', autospec=True, return_value=fake_info
+          ),
+      ):
+        self.assertEqual(
+            binary_cross_entropy_ops._prefers_uncompacted_rows(), expected
+        )
+
+  def test_compact_n_buckets(self):
+    with mock.patch.object(
+        binary_cross_entropy_ops, '_get_mxu_size', return_value=128
+    ):
+      self.assertEqual(binary_cross_entropy_ops._compact_n_buckets(64), (64,))
+      self.assertEqual(binary_cross_entropy_ops._compact_n_buckets(128), (128,))
+      self.assertEqual(
+          binary_cross_entropy_ops._compact_n_buckets(256), (128, 256)
+      )
+      self.assertEqual(
+          binary_cross_entropy_ops._compact_n_buckets(768), (256, 384, 768)
+      )
+      self.assertEqual(
+          binary_cross_entropy_ops._compact_n_buckets(1280),
+          (384, 640, 1280),
+      )
+
+    with mock.patch.object(
+        binary_cross_entropy_ops, '_get_mxu_size', return_value=256
+    ):
+      self.assertEqual(binary_cross_entropy_ops._compact_n_buckets(256), (256,))
+      self.assertEqual(
+          binary_cross_entropy_ops._compact_n_buckets(768), (256, 512, 768)
+      )
+      self.assertEqual(
+          binary_cross_entropy_ops._compact_n_buckets(1280), (512, 768, 1280)
+      )
+
+  @parameterized.named_parameters(
+      dict(testcase_name='weights', expected=True),
+      dict(testcase_name='row_mask', use_row_mask=True, expected=True),
+      dict(testcase_name='no_mask', use_weights=False, expected=False),
+      dict(testcase_name='metrics', return_metrics=True, expected=False),
+      dict(testcase_name='4d_activations', leading_axis=True, expected=False),
+      dict(testcase_name='flag_off', use_flash_bce=False, expected=False),
+      dict(
+          testcase_name='tpu_7x', prefers_uncompacted_rows=True, expected=False
+      ),
+  )
+  def test_flash_bce_compacts_rows_only_when_it_can(
+      self,
+      expected: bool,
+      use_flash_bce: bool = True,
+      use_weights: bool = True,
+      use_row_mask: bool = False,
+      return_metrics: bool = False,
+      leading_axis: bool = False,
+      prefers_uncompacted_rows: bool = False,
+  ):
+    shape = (1, 2, 4) if leading_axis else (2, 4)
+    mask = jnp.broadcast_to(jnp.arange(4) % 2 == 0, shape)
+    weights = mask.astype(jnp.float32) if use_weights else None
+
+    with (
+        mock.patch.object(
+            binary_cross_entropy_ops,
+            '_prefers_uncompacted_rows',
+            return_value=prefers_uncompacted_rows,
+        ),
+        mock.patch.object(
+            binary_cross_entropy_ops,
+            '_cut_binary_cross_entropy_compacted',
+            wraps=binary_cross_entropy_ops._cut_binary_cross_entropy_compacted,
+        ) as mock_compacted,
+    ):
+      binary_cross_entropy_ops.cut_binary_cross_entropy(
+          jnp.ones(shape + (8,), dtype=jnp.float32),
+          jnp.ones((16, 8), dtype=jnp.float32),
+          jnp.zeros(shape + (2,), dtype=jnp.int32),
+          weights=None if use_row_mask else weights,
+          row_mask=mask if use_row_mask else None,
+          return_metrics=return_metrics,
+          use_pallas=False,
+          optimize_large_l=True,
+          use_flash_bce=use_flash_bce,
+      )
+
+    self.assertEqual(mock_compacted.called, expected)
+
+  def test_compacted_respects_emb_spec(self):
+    devices = jax.devices()
+    mesh = jax.sharding.Mesh(np.array(devices), ('data',))
+    act_spec = jax.sharding.PartitionSpec('data', None, None)
+    n_dev = len(devices)
+    activations = jax.device_put(
+        jnp.ones((n_dev * 2, 4, 8), dtype=jnp.float32),
+        jax.sharding.NamedSharding(mesh, act_spec),
+    )
+    embeddings = jnp.ones((n_dev * 8, 8), dtype=jnp.float32)
+    targets = jax.device_put(
+        jnp.zeros((n_dev * 2, 4, 2), dtype=jnp.int32),
+        jax.sharding.NamedSharding(mesh, act_spec),
+    )
+    weights = jax.device_put(
+        jnp.broadcast_to(jnp.arange(4) % 2 == 0, (n_dev * 2, 4)).astype(
+            jnp.float32
+        ),
+        jax.sharding.NamedSharding(
+            mesh, jax.sharding.PartitionSpec('data', None)
+        ),
+    )
+
+    with mock.patch.object(
+        binary_cross_entropy_ops,
+        '_prefers_uncompacted_rows',
+        return_value=False,
+    ):
+      with self.assertRaises(NotImplementedError):
+        binary_cross_entropy_ops.cut_binary_cross_entropy(
+            activations,
+            embeddings,
+            targets,
+            weights=weights,
+            mesh=mesh,
+            act_spec=act_spec,
+            emb_spec=jax.sharding.PartitionSpec(None, 'data'),
+            use_pallas=False,
+            optimize_large_l=True,
+            use_flash_bce=True,
+        )
+
+      vocab_emb_spec = jax.sharding.PartitionSpec('data', None)
+      sharded_embeddings = jax.device_put(
+          embeddings, jax.sharding.NamedSharding(mesh, vocab_emb_spec)
+      )
+
+      def loss_fn(a, e, *, flash: bool):
+        return binary_cross_entropy_ops.cut_binary_cross_entropy(
+            a,
+            e,
+            targets,
+            weights=weights,
+            mesh=mesh,
+            act_spec=act_spec,
+            emb_spec=vocab_emb_spec,
+            use_pallas=False,
+            optimize_large_l=True,
+            use_flash_bce=flash,
+        )
+
+      ref_da, ref_de = jax.jit(
+          jax.grad(lambda a, e: loss_fn(a, e, flash=False), argnums=(0, 1))
+      )(activations, sharded_embeddings)
+      got_da, got_de = jax.jit(
+          jax.grad(lambda a, e: loss_fn(a, e, flash=True), argnums=(0, 1))
+      )(activations, sharded_embeddings)
+      np.testing.assert_allclose(got_da, ref_da, atol=1e-5, rtol=1e-5)
+      np.testing.assert_allclose(got_de, ref_de, atol=1e-5, rtol=1e-5)
+      # The gradient of the table is laid out as without the flag.
+      self.assertEqual(got_de.sharding, ref_de.sharding)
+
+  @parameterized.named_parameters(
+      # With 1,280 rows, these rates cover every bucket of both MXU sizes.
+      ('zero_active', 0.0, 1.0, False, False),
+      ('sparse_25pct_weights', 0.25, 1.0, False, False),
+      ('sparse_25pct_negative_weights', 0.25, -0.5, False, False),
+      ('sparse_25pct_row_mask', 0.25, 1.0, True, False),
+      ('sparse_35pct_weights', 0.35, 1.0, False, False),
+      ('half_active', 0.5, 1.0, False, False),
+      ('all_active', 1.0, 1.0, False, False),
+      # Chips that compute every row instead (TPU 7x) give the same result.
+      ('sparse_25pct_weights_uncompacted', 0.25, 1.0, False, True),
+      ('sparse_25pct_row_mask_uncompacted', 0.25, 1.0, True, True),
+  )
+  def test_flash_bce_with_inactive_rows_matches_cut_bce_on_tpu(
+      self,
+      active_rate: float,
+      active_weight: float,
+      use_row_mask: bool,
+      prefers_uncompacted_rows: bool,
+  ):
+    """FlashBCE (`use_pallas=True`) matches Cut BCE with inactive rows."""
+    rng = np.random.default_rng(17)
+    # 16x80 = 1280 rows exercises the multi-bucket lax.switch path.
+    act = jnp.asarray(
+        rng.standard_normal((16, 80, 128)) * 0.2, dtype=jnp.float32
+    )
+    emb = jnp.asarray(rng.standard_normal((1024, 128)) * 0.1, dtype=jnp.float32)
+    weights_np = np.zeros((16, 80), dtype=np.float32)
+    num_active = int(round(16 * 80 * active_rate))
+    if num_active > 0:
+      flat_idx = rng.choice(16 * 80, size=num_active, replace=False)
+      weights_np.reshape(-1)[flat_idx] = active_weight
+    weights = jnp.asarray(weights_np)
+    tgt = jnp.asarray(
+        rng.integers(0, 1024, size=(16, 80, 16)), dtype=jnp.int32
+    )
+
+    def loss_fn(a, e, use_flash_bce):
+      kwargs = dict(
+          block_v=256,
+          block_n=128,
+          use_pallas=True,
+          optimize_large_l=True,
+          use_flash_bce=use_flash_bce,
+      )
+      if not use_row_mask:
+        return binary_cross_entropy_ops.cut_binary_cross_entropy(
+            a, e, tgt, weights=weights, **kwargs
+        )
+      # The caller applies the weights, and marks the active rows for the op.
+      _, per_pos = binary_cross_entropy_ops.cut_binary_cross_entropy(
+          a,
+          e,
+          tgt,
+          return_per_target_losses=True,
+          row_mask=weights != 0,
+          **kwargs,
+      )
+      return jnp.sum(per_pos * weights) / (
+          jnp.sum(weights) + binary_cross_entropy_ops.EPS
+      )
+
+    def value_and_grads(use_flash_bce):
+      def loss(a, e):
+        return loss_fn(a, e, use_flash_bce)
+
+      return jax.jit(jax.value_and_grad(loss, argnums=(0, 1)))(act, emb)
+
+    l_ref, (da_ref, de_ref) = value_and_grads(use_flash_bce=False)
+    # TPU 7x computes every row unless told otherwise here, so both ways of
+    # handling inactive rows run on every chip.
+    with (
+        mock.patch.object(
+            binary_cross_entropy_ops,
+            '_prefers_uncompacted_rows',
+            return_value=prefers_uncompacted_rows,
+        ),
+        mock.patch.object(
+            binary_cross_entropy_ops,
+            '_cut_binary_cross_entropy_compacted',
+            wraps=binary_cross_entropy_ops._cut_binary_cross_entropy_compacted,
+        ) as mock_compacted,
+    ):
+      l_flash, (da_flash, de_flash) = value_and_grads(use_flash_bce=True)
+
+    self.assertEqual(mock_compacted.called, not prefers_uncompacted_rows)
+    np.testing.assert_allclose(l_flash, l_ref, rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(da_flash, da_ref, rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(de_flash, de_ref, rtol=1e-4, atol=1e-5)
+
+  def test_compacted_bucket_configs_recompute_fuse_bwd_pos_correction(self):
+    base_config = binary_cross_entropy_ops.BCEConfig(
+        block_v=256,
+        block_n=128,
+        optimize_large_l=True,
+        use_pallas_fwd=True,
+        accumulate_d_act_in_vmem=True,
+        fuse_bwd_pos_correction=False,
+        use_balanced_block_v=True,
+        use_sublane_vocab_alignment=True,
+        compact_active_rows=True,
+    )
+    # V=32768 < 64 * 1024 (65536), so uncompacted disables fusion, while
+    # smaller buckets cap_n=256 and 512 satisfy V >= 64 * cap_n.
+    tpu_dev = types.SimpleNamespace(platform='tpu')
+    with (
+        mock.patch.object(
+            jax, 'devices', autospec=True, return_value=[tpu_dev]
+        ),
+        mock.patch.object(
+            pltpu,
+            'get_tpu_info',
+            autospec=True,
+            return_value=types.SimpleNamespace(chip_version='v5e'),
+        ),
+    ):
+      cfgs = binary_cross_entropy_ops._make_compacted_bucket_configs(
+          base_config,
+          (256, 512, 1024),
+          vocab_size=32768,
+          hidden=128,
+          explicit_block_v=256,
+          explicit_block_n=128,
+      )
+      self.assertTrue(cfgs[256].fuse_bwd_pos_correction)
+      self.assertTrue(cfgs[512].fuse_bwd_pos_correction)
+      self.assertFalse(cfgs[1024].fuse_bwd_pos_correction)
+
+    with (
+        mock.patch.object(
+            jax, 'devices', autospec=True, return_value=[tpu_dev]
+        ),
+        mock.patch.object(
+            pltpu,
+            'get_tpu_info',
+            autospec=True,
+            return_value=types.SimpleNamespace(chip_version='7x'),
+        ),
+    ):
+      cfgs_7x = binary_cross_entropy_ops._make_compacted_bucket_configs(
+          base_config,
+          (256, 512, 1024),
+          vocab_size=32768,
+          hidden=128,
+          explicit_block_v=256,
+          explicit_block_n=128,
+      )
+      self.assertFalse(cfgs_7x[256].fuse_bwd_pos_correction)
+
+  def test_compacted_sharded_dp_saves_bkt_idx_without_retracing_fwd(self):
+    devices = jax.devices()
+    n_dev = len(devices)
+    mesh = jax.sharding.Mesh(np.array(devices), ('data',))
+    act_spec = jax.sharding.PartitionSpec('data', None, None)
+    mask_spec = jax.sharding.PartitionSpec('data', None)
+    rng = np.random.default_rng(29)
+    # 16x16 = 256 rows per shard so shards can hit different capacity buckets.
+    act = jax.device_put(
+        jnp.asarray(rng.standard_normal((n_dev * 16, 16, 128)) * 0.2),
+        jax.sharding.NamedSharding(mesh, act_spec),
+    )
+    emb = jnp.asarray(rng.standard_normal((512, 128)) * 0.1)
+    tgt = jax.device_put(
+        jnp.asarray(rng.integers(0, 512, size=(n_dev * 16, 16, 4)), jnp.int32),
+        jax.sharding.NamedSharding(mesh, act_spec),
+    )
+    weights_np = np.zeros((n_dev, 16, 16), dtype=np.float32)
+    for dev_idx in range(n_dev):
+      active_rows = 32 if dev_idx % 2 == 0 else 200
+      weights_np[dev_idx].reshape(-1)[:active_rows] = 1.0
+    weights = jax.device_put(
+        jnp.asarray(weights_np.reshape(n_dev * 16, 16)),
+        jax.sharding.NamedSharding(mesh, mask_spec),
+    )
+
+    def loss_fn(a, e, *, flash: bool):
+      return binary_cross_entropy_ops.cut_binary_cross_entropy(
+          a,
+          e,
+          tgt,
+          weights=weights,
+          block_v=256,
+          block_n=128,
+          mesh=mesh,
+          act_spec=act_spec,
+          use_pallas=False,
+          optimize_large_l=True,
+          use_flash_bce=flash,
+      )
+
+    ref_val, (ref_da, ref_de) = jax.jit(
+        jax.value_and_grad(lambda a, e: loss_fn(a, e, flash=False), (0, 1))
+    )(act, emb)
+    with (
+        mock.patch.object(
+            binary_cross_entropy_ops,
+            '_prefers_uncompacted_rows',
+            return_value=False,
+        ),
+        mock.patch.object(
+            binary_cross_entropy_ops,
+            '_compacted_local_fwd',
+            wraps=binary_cross_entropy_ops._compacted_local_fwd,
+        ) as mock_fwd,
+    ):
+      got_val, (got_da, got_de) = jax.jit(
+          jax.value_and_grad(lambda a, e: loss_fn(a, e, flash=True), (0, 1))
+      )(act, emb)
+
+    # `_sharded_bwd` uses `_compacted_local_bwd` directly with saved `bkt_idx`,
+    # so `_compacted_local_fwd` is traced once (for forward only).
+    self.assertEqual(mock_fwd.call_count, 1)
+    np.testing.assert_allclose(got_val, ref_val, rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(got_da, ref_da, rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(got_de, ref_de, rtol=1e-4, atol=1e-5)
 
 
 if __name__ == '__main__':

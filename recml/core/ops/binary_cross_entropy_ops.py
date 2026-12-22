@@ -359,6 +359,9 @@ class BCEConfig:
     use_sublane_vocab_alignment: Whether the Pallas kernels read the table
       without padding its rows to `v_blocks * block_v` (see
       `_table_hbm_rows`). Defaults to False.
+    compact_active_rows: Whether `cut_binary_cross_entropy` runs the kernels
+      only on the rows that its `weights` or `row_mask` mark active (see
+      `_cut_binary_cross_entropy_compacted`). Defaults to False.
 
   Raises:
     ValueError: If `fuse_bwd_pos_correction=True` without
@@ -377,6 +380,7 @@ class BCEConfig:
   fuse_bwd_pos_correction: bool = False
   use_balanced_block_v: bool = False
   use_sublane_vocab_alignment: bool = False
+  compact_active_rows: bool = False
 
   # Sharding specs for VJP backward pass optimization
   mesh: jax.sharding.Mesh | None = None
@@ -1068,6 +1072,451 @@ _cut_binary_cross_entropy.defvjp(
 )
 
 
+def _compact_n_buckets(n_total: int) -> tuple[int, ...]:
+  """Returns MXU-aligned active-row capacity buckets ending at `n_total`."""
+  unit = _get_mxu_size()
+  if n_total <= unit:
+    return (n_total,)
+  candidates = []
+  for frac in (4, 2):
+    c = ((n_total // frac + unit - 1) // unit) * unit
+    if unit <= c < n_total and (not candidates or c > candidates[-1]):
+      candidates.append(c)
+  candidates.append(n_total)
+  return tuple(candidates)
+
+
+def _gather_active_rows(
+    act_2d: jt.Float[jt.Array, "N D"],
+    tgt_2d: jt.Int[jt.Array, "N L"],
+    active: jt.Bool[jt.Array, "N"],
+    cap_n: int,
+    n_total: int,
+) -> tuple[
+    jt.Int[jt.Array, "C"], jt.Float[jt.Array, "C D"], jt.Int[jt.Array, "C L"]
+]:
+  """Gathers up to `cap_n` active rows, padding unused slots with zeros / -1."""
+  active_idx = jnp.nonzero(active, size=cap_n, fill_value=n_total)[0]
+  # Give unused slots distinct out-of-range row ids, so that scattering back
+  # with `unique_indices=True` never sees a repeated index.
+  active_idx = jnp.where(
+      active_idx < n_total,
+      active_idx,
+      n_total + jnp.arange(cap_n, dtype=active_idx.dtype),
+  )
+  act_c = act_2d.at[active_idx].get(mode="fill", fill_value=0)
+  tgt_c = tgt_2d.at[active_idx].get(mode="fill", fill_value=-1)
+  return active_idx, act_c, tgt_c
+
+
+def _make_compacted_bucket_configs(
+    config: BCEConfig,
+    n_buckets: tuple[int, ...],
+    vocab_size: int,
+    hidden: int,
+    *,
+    explicit_block_v: int | None,
+    explicit_block_n: int | None,
+) -> dict[int, BCEConfig]:
+  """Builds per-bucket `BCEConfig` instances shared across fwd and bwd."""
+  bucket_configs: dict[int, BCEConfig] = {}
+  for cap_n in n_buckets:
+    eff_block_v = (
+        _auto_block_v(cap_n, vocab_size)
+        if explicit_block_v is None
+        else min(explicit_block_v, vocab_size)
+    )
+    if explicit_block_n is None:
+      eff_block_n = (
+          _auto_block_n(cap_n, hidden)
+          if config.compact_active_rows
+          else _pallas_lane()
+      )
+    else:
+      eff_block_n = explicit_block_n
+    # Re-evaluate the positive-fusion crossover at each bucket's compacted
+    # token count `cap_n`, so smaller buckets can still fuse positive updates
+    # when `vocab_size < 64 * local_n` but `vocab_size >= 64 * cap_n`.
+    eff_fuse_pos = config.fuse_bwd_pos_correction or (
+        config.compact_active_rows
+        and config.optimize_large_l
+        and config.accumulate_d_act_in_vmem
+        and not _prefers_xla_pos_correction(cap_n, vocab_size)
+    )
+    bucket_configs[cap_n] = dataclasses.replace(
+        config,
+        block_v=eff_block_v,
+        block_n=eff_block_n,
+        compute_metrics=False,
+        global_vocab=vocab_size,
+        mesh=None,
+        act_spec=None,
+        emb_spec=None,
+        fuse_bwd_pos_correction=eff_fuse_pos,
+    )
+  return bucket_configs
+
+
+def _compacted_local_fwd(
+    config: BCEConfig,
+    activations: jt.Float[jt.Array, "B N D"],
+    embeddings: jt.Float[jt.Array, "V D"],
+    targets: jt.Int[jt.Array, "B N L"],
+    active_mask: jt.Bool[jt.Array, "B N"],
+    *,
+    explicit_block_v: int | None,
+    explicit_block_n: int | None,
+) -> tuple[jt.Float[jt.Array, "B N"], jt.Int[jt.Array, ""]]:
+  """Forward pass of compacted Cut BCE; returns `(losses, bkt_idx)`."""
+  b, n, hidden = activations.shape
+  n_total = b * n
+  max_l = targets.shape[-1]
+  vocab_size = embeddings.shape[0]
+  n_buckets = _compact_n_buckets(n_total)
+  buckets_arr = jnp.asarray(n_buckets, dtype=jnp.int32)
+  bucket_configs = _make_compacted_bucket_configs(
+      config,
+      n_buckets,
+      vocab_size,
+      hidden,
+      explicit_block_v=explicit_block_v,
+      explicit_block_n=explicit_block_n,
+  )
+
+  act_2d = jnp.reshape(activations, (n_total, hidden))
+  tgt_2d = jnp.reshape(targets, (n_total, max_l))
+  active = jnp.reshape(active_mask, (n_total,))
+  num_active = jnp.sum(active, dtype=jnp.int32)
+  bkt_idx = jnp.searchsorted(buckets_arr, num_active, side="left")
+
+  def _make_fwd_branch(cap_n: int):
+    cfg = bucket_configs[cap_n]
+
+    def _branch(args):
+      e_s, a2, t2, act_mask = args
+      if cap_n == n_total:
+        loss_y0 = _bce_fwd_local(cfg, a2[None, :, :], e_s, t2[None, :, :])
+        losses = loss_y0[0] * (1.0 / vocab_size)
+        return jnp.where(act_mask, losses, jnp.zeros_like(losses))
+
+      active_idx, act_c, tgt_c = _gather_active_rows(
+          a2, t2, act_mask, cap_n, n_total
+      )
+      loss_y0 = _bce_fwd_local(cfg, act_c[None, :, :], e_s, tgt_c[None, :, :])
+      losses_c = loss_y0[0] * (1.0 / vocab_size)
+      return (
+          jnp.zeros((n_total,), dtype=losses_c.dtype)
+          .at[active_idx]
+          .set(losses_c, mode="drop", unique_indices=True)
+      )
+
+    return _branch
+
+  fwd_branches = tuple(_make_fwd_branch(cn) for cn in n_buckets)
+  losses_1d = jax.lax.switch(
+      bkt_idx, fwd_branches, (embeddings, act_2d, tgt_2d, active)
+  )
+  return jnp.reshape(losses_1d, (b, n)), bkt_idx
+
+
+def _compacted_local_bwd(
+    config: BCEConfig,
+    activations: jt.Float[jt.Array, "B N D"],
+    embeddings: jt.Float[jt.Array, "V D"],
+    targets: jt.Int[jt.Array, "B N L"],
+    active_mask: jt.Bool[jt.Array, "B N"],
+    bkt_idx: jt.Int[jt.Array, ""],
+    d_losses: jt.Float[jt.Array, "B N"],
+    *,
+    explicit_block_v: int | None,
+    explicit_block_n: int | None,
+) -> tuple[jt.Float[jt.Array, "B N D"], jt.Float[jt.Array, "V D"]]:
+  """Backward pass of compacted Cut BCE using saved `bkt_idx`."""
+  b, n, hidden = activations.shape
+  n_total = b * n
+  max_l = targets.shape[-1]
+  vocab_size = embeddings.shape[0]
+  n_buckets = _compact_n_buckets(n_total)
+  bucket_configs = _make_compacted_bucket_configs(
+      config,
+      n_buckets,
+      vocab_size,
+      hidden,
+      explicit_block_v=explicit_block_v,
+      explicit_block_n=explicit_block_n,
+  )
+
+  act_2d = jnp.reshape(activations, (n_total, hidden))
+  tgt_2d = jnp.reshape(targets, (n_total, max_l))
+  active = jnp.reshape(active_mask, (n_total,))
+  dl_1d = jnp.where(
+      active,
+      jnp.reshape(d_losses, (n_total,)),
+      jnp.zeros((n_total,), d_losses.dtype),
+  )
+
+  def _make_bwd_branch(cap_n: int):
+    cfg = bucket_configs[cap_n]
+
+    def _branch(args):
+      e_s, a2, t2, act_mask, dl = args
+      if cap_n == n_total:
+        d_act_3d, d_emb = _bce_bwd_sharded(
+            cfg, dl[None, :], a2[None, :, :], e_s, t2[None, :, :]
+        )
+        return d_emb, d_act_3d[0]
+
+      active_idx, act_c, tgt_c = _gather_active_rows(
+          a2, t2, act_mask, cap_n, n_total
+      )
+      dl_c = dl.at[active_idx].get(mode="fill", fill_value=0)
+      d_act_3d, d_emb = _bce_bwd_sharded(
+          cfg, dl_c[None, :], act_c[None, :, :], e_s, tgt_c[None, :, :]
+      )
+      d_act_c = d_act_3d[0]
+      d_act = (
+          jnp.zeros((n_total, hidden), dtype=d_act_c.dtype)
+          .at[active_idx]
+          .set(d_act_c, mode="drop", unique_indices=True)
+      )
+      return d_emb, d_act
+
+    return _branch
+
+  bwd_branches = tuple(_make_bwd_branch(cn) for cn in n_buckets)
+  d_emb, d_act_2d = jax.lax.switch(
+      bkt_idx, bwd_branches, (embeddings, act_2d, tgt_2d, active, dl_1d)
+  )
+  return jnp.reshape(d_act_2d, (b, n, hidden)), d_emb
+
+
+def _cut_binary_cross_entropy_compacted_local(
+    config: BCEConfig,
+    activations: jt.Float[jt.Array, "B N D"],
+    embeddings: jt.Float[jt.Array, "V D"],
+    targets: jt.Int[jt.Array, "B N L"],
+    active_mask: jt.Bool[jt.Array, "B N"],
+    *,
+    explicit_block_v: int | None,
+    explicit_block_n: int | None,
+) -> jt.Float[jt.Array, "B N"]:
+  """Per-shard Cut BCE that runs the kernels on the active rows only.
+
+  The active rows are gathered into the smallest capacity bucket that holds
+  them, and the losses and gradients are scattered back to their positions.
+  Inactive rows get loss `0.0` and zero gradient (unlike uncompacted Cut BCE,
+  which computes a loss for every row before weighting).
+
+  The `lax.switch` over the buckets sits inside a `jax.custom_vjp` so that the
+  backward pass saves only the inputs and the forward bucket index (not
+  residuals of every branch) and does not differentiate through `jnp.nonzero`.
+
+  Args:
+    config: Configuration of the kernels. Block sizes are set per bucket.
+    activations: Hidden-state outputs of shape `[B, N, D]`.
+    embeddings: Output embedding weights of shape `[V, D]`.
+    targets: Target ids of shape `[B, N, L]`.
+    active_mask: Boolean mask of shape `[B, N]`. True marks an active row.
+    explicit_block_v: The caller's `block_v`, or None to pick one per bucket.
+    explicit_block_n: The caller's `block_n`, or None to pick one per bucket.
+
+  Returns:
+    Per-position losses of shape `[B, N]`.
+  """
+
+  @jax.custom_vjp
+  def _run(
+      emb: jax.Array,
+      act: jax.Array,
+      tgt: jax.Array,
+      active: jax.Array,
+  ) -> jax.Array:
+    losses, _ = _compacted_local_fwd(
+        config,
+        act,
+        emb,
+        tgt,
+        active,
+        explicit_block_v=explicit_block_v,
+        explicit_block_n=explicit_block_n,
+    )
+    return losses
+
+  def _run_fwd(
+      emb: jax.Array,
+      act: jax.Array,
+      tgt: jax.Array,
+      active: jax.Array,
+  ):
+    losses, bkt_idx = _compacted_local_fwd(
+        config,
+        act,
+        emb,
+        tgt,
+        active,
+        explicit_block_v=explicit_block_v,
+        explicit_block_n=explicit_block_n,
+    )
+    return losses, (emb, act, tgt, active, bkt_idx)
+
+  def _run_bwd(res, d_losses):
+    emb, act, tgt, active, bkt_idx = res
+    d_act, d_emb = _compacted_local_bwd(
+        config,
+        act,
+        emb,
+        tgt,
+        active,
+        bkt_idx,
+        d_losses,
+        explicit_block_v=explicit_block_v,
+        explicit_block_n=explicit_block_n,
+    )
+    return d_emb, d_act, None, None
+
+  _run.defvjp(_run_fwd, _run_bwd)
+  return _run(embeddings, activations, targets, active_mask)
+
+
+def _cut_binary_cross_entropy_compacted(
+    config: BCEConfig,
+    activations: jt.Float[jt.Array, "B N D"],
+    embeddings: jt.Float[jt.Array, "V D"],
+    targets: jt.Int[jt.Array, "B N L"],
+    active_mask: jt.Bool[jt.Array, "B N"],
+    *,
+    explicit_block_v: int | None,
+    explicit_block_n: int | None,
+) -> jt.Float[jt.Array, "B N"]:
+  """Sharding-aware dispatcher for active-row compacted Cut BCE."""
+  _check_not_partially_manual(jax.sharding.get_abstract_mesh())
+  _check_vocab_replicated_in_d(config.emb_spec)
+  if config.emb_spec is not None and any(
+      ax is not None for ax in config.emb_spec
+  ):
+    return _cut_binary_cross_entropy(config, activations, embeddings, targets)
+  replicated_activations = _replicate_hidden_dim(activations)
+
+  mesh, act_spec = config.mesh, config.act_spec
+  if mesh is None or act_spec is None:
+    act_sh = _get_sharding(replicated_activations)
+    if isinstance(act_sh, jax.sharding.NamedSharding) and _has_non_manual_axes(
+        act_sh.mesh
+    ):
+      mesh, act_spec = act_sh.mesh, act_sh.spec
+
+  if mesh is None or act_spec is None or not _has_non_manual_axes(mesh):
+    return _cut_binary_cross_entropy_compacted_local(
+        config,
+        replicated_activations,
+        embeddings,
+        targets,
+        active_mask,
+        explicit_block_v=explicit_block_v,
+        explicit_block_n=explicit_block_n,
+    )
+
+  pad_axes = (None,) * (replicated_activations.ndim - len(act_spec))
+  full_act = tuple(act_spec) + pad_axes
+  local_act_spec = jax.sharding.PartitionSpec(*(full_act[:-1] + (None,)))
+  local_mask_spec = jax.sharding.PartitionSpec(*local_act_spec[:-1])
+  rep_emb_spec = jax.sharding.PartitionSpec()
+  embeddings_rep = jax.lax.with_sharding_constraint(
+      embeddings, jax.sharding.NamedSharding(mesh, rep_emb_spec)
+  )
+  # Data-parallel axes along which `d_embeddings` must be summed in backward.
+  dp_axes = []
+  for axis in local_mask_spec:
+    if axis is not None:
+      dp_axes.extend(axis if isinstance(axis, tuple) else (axis,))
+  dp_axes = tuple(dp_axes)
+
+  bkt_shape = (1,) * len(local_mask_spec)
+
+  def _local_fwd(a_l, e_l, t_l, m_l):
+    losses_l, bkt_idx = _compacted_local_fwd(
+        config,
+        a_l,
+        e_l,
+        t_l,
+        m_l,
+        explicit_block_v=explicit_block_v,
+        explicit_block_n=explicit_block_n,
+    )
+    return losses_l, jnp.reshape(bkt_idx, bkt_shape)
+
+  @jax.custom_vjp
+  def _sharded_run(act, emb, tgt, mask):
+    losses, _ = jax.shard_map(
+        _local_fwd,
+        mesh=mesh,
+        in_specs=(
+            local_act_spec,
+            rep_emb_spec,
+            local_act_spec,
+            local_mask_spec,
+        ),
+        out_specs=(local_mask_spec, local_mask_spec),
+        check_vma=False,
+    )(act, emb, tgt, mask)
+    return losses
+
+  def _sharded_fwd(act, emb, tgt, mask):
+    losses, bkt_idx = jax.shard_map(
+        _local_fwd,
+        mesh=mesh,
+        in_specs=(
+            local_act_spec,
+            rep_emb_spec,
+            local_act_spec,
+            local_mask_spec,
+        ),
+        out_specs=(local_mask_spec, local_mask_spec),
+        check_vma=False,
+    )(act, emb, tgt, mask)
+    return losses, (act, emb, tgt, mask, bkt_idx)
+
+  def _sharded_bwd(res, d_losses):
+    act, emb, tgt, mask, bkt_idx = res
+
+    def _local_bwd(a_l, e_l, t_l, m_l, bkt_l, dl_l):
+      da_l, de_l = _compacted_local_bwd(
+          config,
+          a_l,
+          e_l,
+          t_l,
+          m_l,
+          jnp.reshape(bkt_l, ()),
+          dl_l,
+          explicit_block_v=explicit_block_v,
+          explicit_block_n=explicit_block_n,
+      )
+      if dp_axes:
+        de_l = jax.lax.psum(de_l, axis_name=dp_axes)
+      return da_l, de_l
+
+    da, de = jax.shard_map(
+        _local_bwd,
+        mesh=mesh,
+        in_specs=(
+            local_act_spec,
+            rep_emb_spec,
+            local_act_spec,
+            local_mask_spec,
+            local_mask_spec,
+            local_mask_spec,
+        ),
+        out_specs=(local_act_spec, rep_emb_spec),
+        check_vma=False,
+    )(act, emb, tgt, mask, bkt_idx, d_losses)
+    return da, de, None, None
+
+  _sharded_run.defvjp(_sharded_fwd, _sharded_bwd)
+  return _sharded_run(
+      replicated_activations, embeddings_rep, targets, active_mask
+  )
+
+
 def cut_binary_cross_entropy(
     activations: jt.Float[jt.Array, "... B N D"],
     embeddings: jt.Float[jt.Array, "V D"],
@@ -1086,6 +1535,7 @@ def cut_binary_cross_entropy(
     optimize_large_l: bool = False,
     force_bwd_block_v: bool = False,
     use_flash_bce: bool = False,
+    row_mask: jt.Bool[jt.Array, "... B N"] | None = None,
 ) -> (
     jt.Float[jt.Array, ""]
     | tuple[jt.Float[jt.Array, ""], jt.Float[jt.Array, "... B N"]]
@@ -1149,17 +1599,27 @@ def cut_binary_cross_entropy(
       positive-target correction. Defaults to False.
     force_bwd_block_v: If True, force the backward pass to use `block_v`
       directly instead of clamping to `_max_safe_block_v`. Defaults to False.
-    use_flash_bce: If True, compute the loss with the FlashBCE kernels: a
-      Pallas forward kernel with its own VMEM budget, a backward kernel that
-      accumulates `d_activations` in VMEM, MXU-aware ``block_n`` when omitted,
-      vocabulary tiles that divide the table evenly, and a table that is read
-      without row padding. With ``optimize_large_l=True`` the positive-target
-      updates also move into the backward kernel where that is faster (see
-      `_prefers_xla_pos_correction`). The flag changes how the loss is
-      computed, not its value. It lowers the temporary HBM of the op. Its
-      speedup grows with the vocabulary; with a small vocabulary and many
-      tokens it is about as fast as the baseline. Defaults to False, which
-      runs baseline CutBCE.
+    use_flash_bce: If True, use FlashBCE instead of baseline CutBCE. FlashBCE
+      computes the loss with its own kernels: a Pallas forward kernel with its
+      own VMEM budget, a backward kernel that accumulates `d_activations` in
+      VMEM, MXU-aware ``block_n`` when omitted, vocabulary tiles that divide
+      the table evenly, and a table that is read without row padding. With
+      ``optimize_large_l=True`` the positive-target updates also move into
+      the backward kernel where that is faster (see
+      `_prefers_xla_pos_correction`). FlashBCE also compacts the active rows:
+      with 3D activations, ``return_metrics=False`` and either ``weights`` or
+      ``row_mask``, the kernels run only on the active rows (nonzero weight, or
+      True in ``row_mask``), gathered into MXU-aligned capacity buckets, except
+      where computing every row is faster (see `_prefers_uncompacted_rows`).
+      The flag changes how the loss is computed, not its value. It lowers the
+      temporary HBM of the op. When every row is computed, its speedup grows
+      with the vocabulary; with a small vocabulary and many tokens it is about
+      as fast as the baseline. Defaults to False, which runs baseline CutBCE.
+    row_mask: Optional boolean mask of shape ``activations.shape[:-1]``. Rows
+      where it is False get per-position loss 0.0 and zero gradient (metric
+      counts are still returned for every row), and FlashBCE skips them when
+      it compacts rows. Use it when the per-position weights are applied
+      outside this op. Defaults to None.
 
   Returns:
     - ``loss`` if ``return_per_target_losses=False`` and
@@ -1175,8 +1635,8 @@ def cut_binary_cross_entropy(
     ``return_per_target_metrics=True`` or scalar shape ``[]`` when ``False``.
 
   Raises:
-    ValueError: If ``activations`` has rank 5 or above, or if ``weights`` does
-      not exactly match the per-position loss shape.
+    ValueError: If ``activations`` has rank 5 or above, or if ``weights`` or
+      ``row_mask`` does not exactly match the per-position loss shape.
     NotImplementedError: If ``embeddings`` are sharded along hidden dim ``D``,
       or if the active mesh mixes manual and non-manual axes.
   """
@@ -1203,6 +1663,12 @@ def cut_binary_cross_entropy(
         f" {tuple(weights.shape)}."
     )
 
+  if row_mask is not None and tuple(row_mask.shape) != losses_shape:
+    raise ValueError(
+        f"`row_mask` must have shape {losses_shape}, matching"
+        f" `activations.shape[:-1]`. Got shape {tuple(row_mask.shape)}."
+    )
+
   _check_not_partially_manual(jax.sharding.get_abstract_mesh())
 
   # Prevent collective communications inside the loop by forcing replication of
@@ -1218,6 +1684,8 @@ def cut_binary_cross_entropy(
         embeddings, replicated_sharding
     )
 
+  explicit_block_v = block_v
+  explicit_block_n = block_n
   local_n = _local_tokens(activations, mesh, act_spec)
   local_vocab = _local_vocab(embeddings, mesh, emb_spec)
   if block_v is None:
@@ -1233,6 +1701,24 @@ def cut_binary_cross_entropy(
     )
   else:
     effective_block_n = block_n
+
+  # FlashBCE compacts the active rows whenever it can, except on chips where
+  # computing every row is faster.
+  compact_active_rows = use_flash_bce and not _prefers_uncompacted_rows()
+  if compact_active_rows:
+    active_mask = (
+        jnp.asarray(row_mask, dtype=jnp.bool_)
+        if row_mask is not None
+        else (weights != 0 if weights is not None else None)
+    )
+  else:
+    active_mask = None
+  compact = (
+      compact_active_rows
+      and active_mask is not None
+      and not return_metrics
+      and activations.ndim == 3
+  )
   config = BCEConfig(
       block_v=block_v,
       block_n=effective_block_n,
@@ -1253,17 +1739,32 @@ def cut_binary_cross_entropy(
       ),
       use_balanced_block_v=use_flash_bce,
       use_sublane_vocab_alignment=use_flash_bce,
+      compact_active_rows=compact_active_rows,
   )
 
-  res = _cut_binary_cross_entropy(
-      config,
-      activations,
-      embeddings,
-      targets,
-  )
+  if compact and active_mask is not None:
+    res = _cut_binary_cross_entropy_compacted(
+        config,
+        activations,
+        embeddings,
+        targets if targets.ndim == 3 else targets[..., None],
+        active_mask,
+        explicit_block_v=explicit_block_v,
+        explicit_block_n=explicit_block_n,
+    )
+  else:
+    res = _cut_binary_cross_entropy(
+        config,
+        activations,
+        embeddings,
+        targets,
+    )
 
   if return_metrics:
     losses, tp, fp, fn, tn = res
+    if row_mask is not None:
+      # Rows outside `row_mask` have no loss, whether or not they were skipped.
+      losses = jnp.where(row_mask, losses, 0.0)
 
     if weights is not None:
       losses = losses * weights
@@ -1288,6 +1789,8 @@ def cut_binary_cross_entropy(
     return loss, tp, fp, fn, tn
   else:
     losses = res
+    if row_mask is not None:
+      losses = jnp.where(row_mask, losses, 0.0)
 
     if weights is not None:
       losses = losses * weights
@@ -1568,6 +2071,23 @@ def _prefers_xla_pos_correction(
   ):
     return True
   return False
+
+
+def _prefers_uncompacted_rows() -> bool:
+  """Returns True on chips where active-row compaction is a slowdown.
+
+  On TPU 7x, with about a thousand rows per device, value-and-grad over all
+  rows is faster than over the compacted active rows, even when only a quarter
+  of the rows are active. On v5e and v6e compaction is faster. Other
+  generations have not been measured.
+
+  This is decided per chip, not per shape. With a few thousand rows per
+  device, compaction was faster on TPU 7x as well in a one-off measurement, so
+  a row-count threshold could replace this check.
+  """
+  if not any(d.platform == "tpu" for d in jax.devices()):
+    return False
+  return str(pltpu.get_tpu_info().chip_version) == "7x"
 
 
 def _check_vocab_replicated_in_d(
