@@ -661,6 +661,87 @@ def _contract_confusion_rows(
   ).reshape(k_slices, 4, num_thresholds)
 
 
+def _contract_compacted(
+    preds_2d: jax.Array,
+    target_2d: jax.Array,
+    weights_flat: jax.Array,
+    thresholds_arr: jax.Array,
+    *,
+    chunk_size: int,
+    padded_num_samples: int,
+    contract_fn: Callable[[jax.Array, jax.Array, jax.Array], jax.Array],
+) -> jax.Array:
+  """Accumulates confusion-matrix counts over compacted non-zero-weight rows.
+
+  Args:
+    preds_2d: Predictions reshaped to `[num_samples, num_classes_per_sample]`.
+    target_2d: Dense labels of shape `[num_samples, num_classes_per_sample]` or
+      integer positive-class indices of shape `[num_samples, L]`.
+    weights_flat: Float32 sample weights reshaped to `[K, num_samples]`, where
+      `K` is the number of weight slices.
+    thresholds_arr: 1D float32 array of thresholds of shape `[num_thresholds]`.
+    chunk_size: Positive integer number of compacted rows per `while_loop`
+      chunk.
+    padded_num_samples: Sample count padded to a multiple of `chunk_size`
+      (fitting in signed `int32`) for fixed-size `jnp.nonzero` gathering.
+    contract_fn: Callback taking `(chunk_preds, chunk_target, chunk_weights)`
+      for `chunk_size` rows and returning a float32 array of shape `[K, 4,
+      num_thresholds]` ordered `(tp, tn, fp, fn)` along axis 1.
+
+  Returns:
+    Float32 array of shape `[K, 4, num_thresholds]` ordered `(tp, tn, fp, fn)`
+    along axis 1, summed over all compacted chunks.
+  """
+  k_slices = weights_flat.shape[0]
+  num_thresholds = thresholds_arr.shape[0]
+  chunk_size_i32 = jnp.int32(chunk_size)
+  has_nonzero_weight = jnp.any(weights_flat != 0, axis=0)
+  num_nonzero_rows = jnp.sum(has_nonzero_weight, dtype=jnp.int32)
+  nonzero_row_indices = jnp.nonzero(
+      has_nonzero_weight, size=padded_num_samples, fill_value=0
+  )[0].astype(jnp.int32)
+  num_chunks = jnp.where(
+      num_nonzero_rows > jnp.int32(0),
+      (num_nonzero_rows - jnp.int32(1)) // chunk_size_i32 + jnp.int32(1),
+      jnp.int32(0),
+  )
+  offsets = jnp.arange(chunk_size, dtype=jnp.int32)
+
+  def _compact_step(
+      carry: tuple[jax.Array, jax.Array],
+  ) -> tuple[jax.Array, jax.Array]:
+    chunk_idx, acc = carry
+    start = chunk_idx * chunk_size_i32
+    chunk_row_indices = jax.lax.dynamic_slice(
+        nonzero_row_indices, (start,), (chunk_size,)
+    )
+    in_range = offsets < num_nonzero_rows - start
+    # Mask weights (not counts) via jnp.where so padded row-0 tails with inf or
+    # NaN weights contribute exact 0.0 against finite counts.
+    chunk_weights = jnp.where(
+        in_range[None, :], weights_flat[:, chunk_row_indices], jnp.float32(0.0)
+    )
+    return chunk_idx + jnp.int32(1), acc + contract_fn(
+        preds_2d[chunk_row_indices], target_2d[chunk_row_indices], chunk_weights
+    )
+
+  # Propagate varying manual-axis metadata for jax.shard_map(check_vma=True)
+  # without reading input values (so NaN/inf entries cannot leak).
+  zero = (
+      jnp.zeros_like(preds_2d, shape=(), dtype=jnp.float32)
+      + jnp.zeros_like(target_2d, shape=(), dtype=jnp.float32)
+      + jnp.zeros_like(weights_flat, shape=(), dtype=jnp.float32)
+      + jnp.zeros_like(thresholds_arr, shape=(), dtype=jnp.float32)
+  )
+  init_acc = jnp.broadcast_to(zero, (k_slices, 4, num_thresholds))
+  _, contracted = jax.lax.while_loop(
+      lambda carry: carry[0] < num_chunks,
+      _compact_step,
+      (jnp.int32(0), init_acc),
+  )
+  return contracted
+
+
 def estimate_confusion_matrix_batched(
     predictions: jax.Array,
     labels: jax.Array,
@@ -669,6 +750,7 @@ def estimate_confusion_matrix_batched(
     *,
     sparse_positive_indices: jax.Array | None = None,
     threshold_batch_size: int | None = None,
+    compact_chunk_size: int | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
   """Estimates the confusion matrix of binary predictions across weight batches.
 
@@ -701,6 +783,37 @@ def estimate_confusion_matrix_batched(
       `len(thresholds) > 10` (checked against `predictions.size` for predictions
       scans and `sparse_positive_indices.size` for `tp` on the sparse path), and
       use a single `jax.vmap` otherwise.
+    compact_chunk_size: Optional static Python `int` (`>= 1`, excluding `bool`
+      and `np.integer`) giving the number of flattened sample rows per compacted
+      chunk (`None` disables compaction; mark static under `jax.jit`).
+      Compaction activates only when `compact_chunk_size < prod(sample_dims)`,
+      the chunk-padded row count fits in signed `int32` (`<= 2**31 - 1`), and
+      predictions threshold evaluation uses chunked `jax.lax.scan` (not a single
+      `jax.vmap`). When active, the function packs every flattened sample row
+      whose `float32` weight is non-zero in any of the `K` slices (keeping
+      negative, `inf`, and `NaN` weights) into fixed-size `jax.lax.while_loop`
+      chunks; all-zero weight batches inspect weights and execute zero chunks.
+      Padded tail entries use row zero as their fill index, and their weights
+      are masked to zero before `jax.lax.Precision.HIGHEST` contraction so
+      non-finite weights on row zero cannot leak. Outputs match the uncompacted
+      path bitwise whenever all per-sample counts and weighted partial sums fit
+      exactly in `float32`'s 24-bit significand and exponent range (for example,
+      integer weights and counts whose partial sums stay within `[-2**24,
+      2**24]`); otherwise chunked summation order can introduce rounding
+      differences (for example, decimal fractions, where drift can grow with
+      chunk count, or cancellation and overflow with signed weights). When
+      `sample_dims` are sharded under automatic SPMD (such as `DataParallel` or
+      FSDP), wrap this call in `jax.shard_map` over the batch axes and sum `(tp,
+      tn, fp, fn)` with `jax.lax.psum` so compaction stays per-shard; calling
+      directly under GSPMD replicates compaction and all-reduces gathered chunks
+      each step (or may replicate the operand on TPU). When active,
+      differentiating returned counts with respect to `weights_batch` is
+      unsupported (`jax.grad` and `jax.vjp` raise `ValueError` through
+      `jax.lax.while_loop`, and `jax.jvp` drops tangents on all-zero-weight
+      rows; keep counts in `aux` or leave `compact_chunk_size=None`). On TPU,
+      prefer a multiple of 8 (such as 64 or 128) to match `T(8, 128)` tiling and
+      balance gathered chunk size against at most `compact_chunk_size - 1`
+      padded tail rows.
 
   Returns:
     A tuple of `(tp, tn, fp, fn)` arrays, each of shape `[K, len(thresholds)]`
@@ -710,8 +823,8 @@ def estimate_confusion_matrix_batched(
     ValueError: If `predictions.shape != labels.shape`, `weights_batch.ndim < 1`
       or `weights_batch.ndim > predictions.ndim`, `weights_batch.shape[1:]` does
       not match the leading dimensions of `predictions`, `thresholds` is not 1D,
-      `threshold_batch_size` is not a positive integer, or
-      `sparse_positive_indices` is provided with `len(class_dims) != 1`, a
+      `threshold_batch_size` or `compact_chunk_size` is not a positive integer,
+      or `sparse_positive_indices` is provided with `len(class_dims) != 1`, a
       rank/leading-shape mismatch against `predictions.shape[:-1]`, or a
       non-integer dtype.
   """
@@ -736,6 +849,7 @@ def estimate_confusion_matrix_batched(
     )
   thresholds_arr = _as_1d_thresholds(thresholds)
   _validate_optional_positive_int(threshold_batch_size, "threshold_batch_size")
+  _validate_optional_positive_int(compact_chunk_size, "compact_chunk_size")
   if sparse_positive_indices is not None:
     if sample_ndims != predictions.ndim - 1:
       raise ValueError(
@@ -758,6 +872,7 @@ def estimate_confusion_matrix_batched(
           f" {sparse_positive_indices.dtype}."
       )
 
+  k_slices = weights_batch.shape[0]
   num_samples = math.prod(predictions.shape[:sample_ndims])
   num_classes_per_sample = math.prod(predictions.shape[sample_ndims:])
   num_thresholds = thresholds_arr.shape[0]
@@ -798,20 +913,66 @@ def estimate_confusion_matrix_batched(
       sparse_positive_indices.size if sparse_positive_indices is not None else 0
   )
 
-  raw_target = (
-      sparse_positive_indices if sparse_positive_indices is not None else labels
+  def _contract_rows(
+      rows_preds: jax.Array, rows_target: jax.Array, rows_weights: jax.Array
+  ) -> jax.Array:
+    return _contract_confusion_rows(
+        rows_preds,
+        rows_target,
+        rows_weights,
+        thresholds_arr,
+        is_sparse=is_sparse,
+        predictions_size=predictions.size,
+        sparse_size=sparse_size,
+        scan_unroll=_scan_unroll,
+        eval_thresholds=_eval_thresholds,
+    )
+
+  # Pad to a multiple of compact_chunk_size because jax.lax.dynamic_slice clamps
+  # overrunning start indices backward instead of padding the trailing chunk.
+  padded_num_samples = (
+      ((num_samples - 1) // compact_chunk_size + 1) * compact_chunk_size
+      if compact_chunk_size is not None and compact_chunk_size < num_samples
+      else 0
   )
-  contracted = _contract_confusion_rows(
-      preds_2d,
-      raw_target,
-      weights_batch,
-      thresholds_arr,
-      is_sparse=is_sparse,
-      predictions_size=predictions.size,
-      sparse_size=sparse_size,
-      scan_unroll=_scan_unroll,
-      eval_thresholds=_eval_thresholds,
-  )
+  if (
+      compact_chunk_size is not None
+      and compact_chunk_size < num_samples
+      and padded_num_samples <= np.iinfo(np.int32).max
+      and _scan_unroll(predictions.size) is not None
+  ):
+    weights_flat = jnp.asarray(weights_batch, dtype=jnp.float32).reshape(
+        k_slices, num_samples
+    )
+    if sparse_positive_indices is not None:
+      target_2d = jnp.asarray(sparse_positive_indices).reshape(
+          num_samples, sparse_positive_indices.shape[-1]
+      )
+    else:
+      # Cast non-JAX labels to bool on the host so device conversion does not
+      # zero 64-bit (when jax_enable_x64=False) or subnormal float32 positives,
+      # while deferring jax.Array casts until active rows are gathered.
+      label_dtype = None if isinstance(labels, jax.Array) else jnp.bool_
+      target_2d = jnp.asarray(labels, dtype=label_dtype).reshape(
+          num_samples, num_classes_per_sample
+      )
+    # Lift non-JAX inputs such as NumPy arrays before traced indexing.
+    contracted = _contract_compacted(
+        jnp.asarray(preds_2d),
+        target_2d,
+        weights_flat,
+        thresholds_arr,
+        chunk_size=compact_chunk_size,
+        padded_num_samples=padded_num_samples,
+        contract_fn=_contract_rows,
+    )
+  else:
+    raw_target = (
+        sparse_positive_indices
+        if sparse_positive_indices is not None
+        else labels
+    )
+    contracted = _contract_rows(preds_2d, raw_target, weights_batch)
   return (
       contracted[:, 0, :],
       contracted[:, 1, :],
