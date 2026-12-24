@@ -13,7 +13,9 @@
 # limitations under the License.
 """Tests for binary_cross_entropy_ops."""
 
+from collections.abc import Sequence
 import types
+from typing import Any
 from unittest import mock
 
 from absl import logging
@@ -1194,6 +1196,33 @@ class BinaryCrossEntropyOpsTest(parameterized.TestCase):
     np.testing.assert_allclose(g_act_opt, g_act_ref, atol=1e-5, rtol=1e-5)
     np.testing.assert_allclose(g_emb_opt, g_emb_ref, atol=1e-5, rtol=1e-5)
 
+  def test_cut_bce_optimize_large_l_int8_targets(self) -> None:
+    key_act, key_emb = jax.random.split(jax.random.PRNGKey(0))
+    activations = jax.random.normal(key_act, (1, 1, 4), jnp.float32)
+    embeddings = jax.random.normal(key_emb, (300, 4), jnp.float32)
+    targets_i8 = jnp.asarray([[[-1, 127, 127]]], jnp.int8)
+
+    def loss_fn(act: jax.Array, emb: jax.Array, tgt: jax.Array) -> Any:
+      return binary_cross_entropy_ops.cut_binary_cross_entropy(
+          act,
+          emb,
+          tgt,
+          block_v=128,
+          use_pallas=False,
+          optimize_large_l=True,
+      )
+
+    val_and_grad = jax.jit(jax.value_and_grad(loss_fn, argnums=(0, 1)))
+    loss_i8, (g_act_i8, g_emb_i8) = val_and_grad(
+        activations, embeddings, targets_i8
+    )
+    loss_i32, (g_act_i32, g_emb_i32) = val_and_grad(
+        activations, embeddings, targets_i8.astype(jnp.int32)
+    )
+    np.testing.assert_allclose(loss_i8, loss_i32, atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(g_act_i8, g_act_i32, atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(g_emb_i8, g_emb_i32, atol=1e-5, rtol=1e-5)
+
   def test_force_bwd_block_v(self):
     config_clamped = binary_cross_entropy_ops.BCEConfig(
         block_v=11008, block_n=256, force_bwd_block_v=False
@@ -2355,6 +2384,282 @@ class FlashBCEActiveRowCompactionTest(parameterized.TestCase):
     np.testing.assert_allclose(got_val, ref_val, rtol=1e-4, atol=1e-5)
     np.testing.assert_allclose(got_da, ref_da, rtol=1e-4, atol=1e-5)
     np.testing.assert_allclose(got_de, ref_de, rtol=1e-4, atol=1e-5)
+
+
+class UniqueValidTargetsTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='1d',
+          targets=[-1, 3, 1, 3, 4, 7],
+          vocab=4,
+          exp_t=[0, 1, 3, 0, 0, 0],
+          exp_valid=[0, 1, 1, 0, 0, 0],
+      ),
+      dict(
+          testcase_name='3d',
+          targets=[
+              [[-1, 2, 2], [3, 0, 3], [1, 1, 4]],
+              [[0, 4, 2], [2, 1, 0], [-1, 4, 5]],
+          ],
+          vocab=4,
+          exp_t=[
+              [[0, 2, 0], [0, 3, 0], [1, 0, 0]],
+              [[0, 2, 0], [0, 1, 2], [0, 0, 0]],
+          ],
+          exp_valid=[
+              [[0, 1, 0], [1, 1, 0], [1, 0, 0]],
+              [[1, 1, 0], [1, 1, 1], [0, 0, 0]],
+          ],
+      ),
+      dict(
+          testcase_name='l0',
+          targets=[[]],
+          vocab=4,
+          exp_t=[[]],
+          exp_valid=[[]],
+      ),
+      dict(
+          testcase_name='l1_valid',
+          targets=[2],
+          vocab=4,
+          exp_t=[2],
+          exp_valid=[1],
+      ),
+      dict(
+          testcase_name='l1_invalid',
+          targets=[4],
+          vocab=4,
+          exp_t=[0],
+          exp_valid=[0],
+      ),
+      dict(
+          testcase_name='int8',
+          targets=[-1, 127, 127],
+          vocab=300,
+          exp_t=[0, 127, 0],
+          exp_valid=[0, 1, 0],
+          dtype=jnp.int8,
+      ),
+      dict(
+          testcase_name='uint8',
+          targets=[255, 0, 255],
+          vocab=300,
+          exp_t=[0, 255, 0],
+          exp_valid=[1, 1, 0],
+          dtype=jnp.uint8,
+      ),
+      dict(
+          testcase_name='int16',
+          targets=[-1, 32767, 32767],
+          vocab=70000,
+          exp_t=[0, 32767, 0],
+          exp_valid=[0, 1, 0],
+          dtype=jnp.int16,
+      ),
+      dict(
+          testcase_name='uint16',
+          targets=[65535, 1, 65535],
+          vocab=70000,
+          exp_t=[1, 65535, 0],
+          exp_valid=[1, 1, 0],
+          dtype=jnp.uint16,
+      ),
+      dict(
+          testcase_name='uint32',
+          targets=[2**32 - 1, 3, 0, 3, 4],
+          vocab=4,
+          exp_t=[0, 3, 0, 0, 0],
+          exp_valid=[1, 1, 0, 0, 0],
+          dtype=jnp.uint32,
+          exp_dtype=jnp.uint32,
+      ),
+  )
+  def test_unique_valid_targets(
+      self,
+      targets: Sequence[Any],
+      vocab: int,
+      exp_t: Sequence[Any],
+      exp_valid: Sequence[Any],
+      dtype: jax.typing.DTypeLike = jnp.int32,
+      exp_dtype: jax.typing.DTypeLike = jnp.int32,
+  ) -> None:
+    safe_t, valid = binary_cross_entropy_ops.unique_valid_targets(
+        jnp.asarray(targets, dtype), vocab
+    )
+    self.assertEqual((safe_t.dtype, valid.dtype), (exp_dtype, jnp.bool_))
+    np.testing.assert_array_equal(safe_t, np.asarray(exp_t, exp_dtype))
+    np.testing.assert_array_equal(valid, np.asarray(exp_valid, bool))
+
+  @parameterized.named_parameters(
+      ('vocab_zero', [0, 1], np.int32, 0, '`vocab` must be a positive integer'),
+      ('vocab_neg', [0, 1], np.int32, -1, '`vocab` must be a positive integer'),
+      ('vocab_bool', [0, 1], np.int32, True, '`vocab` must be a positive'),
+      ('vocab_float', [0, 1], np.int32, 2.5, '`vocab` must be a positive'),
+      ('float_targets', [0.0, 1.0], np.float32, 4, 'integer array.*float32'),
+      ('bool_targets', [True, False], np.bool_, 4, 'integer array.*bool'),
+      ('scalar_targets', 1, np.int32, 4, r'integer array.*shape=\(\)'),
+  )
+  def test_unique_valid_targets_raises(self, targets, dtype, vocab, msg):
+    with self.assertRaisesRegex(ValueError, msg):
+      binary_cross_entropy_ops.unique_valid_targets(
+          jnp.asarray(targets, dtype), vocab
+      )
+
+  def test_build_bwd_pos_buckets_int8_targets(self) -> None:
+    targets_i8 = jnp.asarray([[-1, 127, 127]], jnp.int8)
+    build_buckets = jax.jit(
+        binary_cross_entropy_ops._build_bwd_pos_buckets,
+        static_argnums=(1, 2, 3),
+    )
+    off_i8, pk_i8 = build_buckets(targets_i8, 300, 128, 3)
+    off_i32, pk_i32 = build_buckets(targets_i8.astype(jnp.int32), 300, 128, 3)
+    np.testing.assert_array_equal(off_i8, np.asarray([0, 1, 1, 1], np.int32))
+    np.testing.assert_array_equal(off_i8, off_i32)
+    np.testing.assert_array_equal(pk_i8, pk_i32)
+
+
+class SparseBinaryCrossEntropyFromLogitsTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      ('asymmetric', [0.0, 2.0, -1.0, 1.0], [-1, 2, 1, 1, 4], 0.8616496),
+      ('neg_inf_non_pos', [-np.inf, 0.0], [-1], float(np.log(2.0) / 2.0)),
+  )
+  def test_sparse_bce_from_logits_literal_oracle(
+      self, logits, targets, expected
+  ):
+    loss = binary_cross_entropy_ops.sparse_binary_cross_entropy_from_logits(
+        jnp.asarray(logits, jnp.float32), jnp.asarray(targets, jnp.int32)
+    )
+    np.testing.assert_allclose(loss, expected, atol=1e-6, rtol=1e-6)
+
+  @parameterized.named_parameters(
+      ('bf16', jnp.bfloat16, 500.0),
+      ('f16', jnp.float16, 2048.0),
+  )
+  def test_sparse_bce_from_logits_accumulates_in_f32(
+      self, dtype: jax.typing.DTypeLike, pos_logit: float
+  ) -> None:
+    fn = binary_cross_entropy_ops.sparse_binary_cross_entropy_from_logits
+    # 500 in bf16 and 2048 in f16 absorb log(2) unless accumulated in f32.
+    loss = fn(jnp.asarray([pos_logit, 0.0], dtype), jnp.asarray([0], jnp.int32))
+    self.assertEqual(loss.dtype, dtype)
+    np.testing.assert_allclose(
+        loss.astype(jnp.float32), float(np.log(2.0) / 2.0), rtol=1e-2
+    )
+
+  def test_sparse_bce_from_logits_bf16_precision_and_grad(self) -> None:
+    fn = binary_cross_entropy_ops.sparse_binary_cross_entropy_from_logits
+    # Softplus in bf16 collapses z >= 5.0 to 0 loss and z >= 7.0 to 0 grad.
+    logits = jnp.asarray([[5.0, -20.0], [7.0, -20.0]], jnp.bfloat16)
+    tgt = jnp.asarray([[0], [0]], jnp.int32)
+    loss = fn(logits, tgt)
+    self.assertEqual(loss.dtype, jnp.bfloat16)
+    np.testing.assert_allclose(
+        loss.astype(jnp.float32), [3.357675e-3, 4.557343e-4], rtol=2e-2
+    )
+    grad = jax.grad(lambda z: jnp.sum(fn(z, tgt)))(logits)
+    self.assertEqual(grad.dtype, jnp.bfloat16)
+    np.testing.assert_allclose(
+        grad[:, 0].astype(jnp.float32), [-3.346425e-3, -4.555256e-4], rtol=2e-2
+    )
+
+  def test_sparse_bce_from_logits_pos_inf_nan(self):
+    loss = binary_cross_entropy_ops.sparse_binary_cross_entropy_from_logits(
+        jnp.asarray([np.inf, 0.0], jnp.float32), jnp.asarray([0], jnp.int32)
+    )
+    self.assertTrue(bool(jnp.isnan(loss)))
+
+  @parameterized.named_parameters(
+      dict(testcase_name='1d', shape=(8,), targets=[-1, 2, 2, 8, 9]),
+      dict(
+          testcase_name='3d',
+          shape=(2, 3, 8),
+          targets=[
+              [[1, 1, -1], [8, -2, 9], [0, 3, 3]],
+              [[0, 7, 3], [5, -1, 5], [4, 2, 8]],
+          ],
+      ),
+      dict(testcase_name='l0', shape=(2, 4), targets=[[], []]),
+      dict(
+          testcase_name='int8',
+          shape=(1, 300),
+          targets=[[127, -1, 127]],
+          tgt_dtype=jnp.int8,
+      ),
+      dict(
+          testcase_name='pos20',
+          shape=(1, 8),
+          targets=[[0, 1, -1]],
+          tol=(1e-6, 1e-4),
+          offset=20.0,
+      ),
+      dict(
+          testcase_name='bf16',
+          shape=(1, 16),
+          targets=[[0, 5, -1]],
+          dtype=jnp.bfloat16,
+          tol=(5e-3, 5e-3),
+      ),
+      dict(
+          testcase_name='f16',
+          shape=(1, 16),
+          targets=[[0, 5, -1]],
+          dtype=jnp.float16,
+          tol=(1e-4, 1e-3),
+      ),
+  )
+  def test_sparse_bce_from_logits_matches_keras(
+      self,
+      shape,
+      targets,
+      dtype=jnp.float32,
+      tgt_dtype=jnp.int32,
+      tol=(1e-6, 1e-5),
+      offset=0.0,
+  ):
+    atol, rtol = tol
+    logits = jax.random.normal(jax.random.PRNGKey(0), shape, dtype) + offset
+    tgt = jnp.asarray(targets, tgt_dtype)
+    fn = binary_cross_entropy_ops.sparse_binary_cross_entropy_from_logits
+    loss_eager, loss_jit = fn(logits, tgt), jax.jit(fn)(logits, tgt)
+    hot = jax.nn.one_hot(tgt.astype(jnp.int32), shape[-1]) > 0
+    multi_hot = jnp.any(hot, axis=-2).astype(jnp.float32)
+    ref = keras.losses.binary_crossentropy(
+        multi_hot, logits.astype(jnp.float32), from_logits=True
+    )
+    self.assertEqual((loss_eager.dtype, loss_jit.dtype), (dtype, dtype))
+    np.testing.assert_allclose(loss_eager, ref, atol=atol, rtol=rtol)
+    np.testing.assert_allclose(loss_jit, ref, atol=atol, rtol=rtol)
+
+  def test_sparse_bce_from_logits_vmap(self) -> None:
+    fn = binary_cross_entropy_ops.sparse_binary_cross_entropy_from_logits
+    logits = jax.random.normal(jax.random.PRNGKey(1), (3, 8), jnp.float32)
+    targets = jnp.asarray(
+        [[0, 2, 2, -1], [-1, 8, 1, 7], [-1, -1, -1, -1]], jnp.int32
+    )
+    out = jax.vmap(fn)(logits, targets)
+    self.assertEqual((out.shape, out.dtype), ((3,), jnp.float32))
+    np.testing.assert_allclose(out, fn(logits, targets), atol=1e-6, rtol=1e-6)
+
+  @parameterized.named_parameters(
+      ('scalar_logits', (), jnp.float32, (1,), jnp.int32, 'floating-point'),
+      ('int_logits', (2, 4), jnp.int32, (2, 2), jnp.int32, 'floating.*int32'),
+      ('rank_3d_2d', (2, 3, 4), jnp.float32, (2, 3), jnp.int32, 'rank 3'),
+      ('rank_1d_0d', (4,), jnp.float32, (), jnp.int32, 'rank 1'),
+      ('shape_mismatch', (2, 3, 4), jnp.float32, (2, 4, 2), jnp.int32, 'lead'),
+      ('empty_vocab', (2, 0), jnp.float32, (2, 2), jnp.int32, '`vocab`'),
+      ('float_targets', (2, 4), jnp.float32, (2, 2), jnp.float32, 'float32'),
+  )
+  def test_sparse_bce_from_logits_raises(
+      self, logits_shape, logits_dtype, targets_shape, targets_dtype, msg
+  ):
+    fn = binary_cross_entropy_ops.sparse_binary_cross_entropy_from_logits
+    with self.assertRaisesRegex(ValueError, msg):
+      fn(
+          jnp.zeros(logits_shape, logits_dtype),
+          jnp.zeros(targets_shape, targets_dtype),
+      )
 
 
 if __name__ == '__main__':
