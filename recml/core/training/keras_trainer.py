@@ -94,6 +94,25 @@ class KerasTask(abc.ABC):
     """
     return self.create_model(**kwargs)
 
+  def create_eval_callbacks(
+      self, model: keras.Model
+  ) -> Sequence[keras.callbacks.Callback]:
+    """Returns extra callbacks for evaluating `model`.
+
+    They run after the trainer restores the evaluated checkpoint into `model`
+    and after `self.eval_callbacks`, so `on_test_begin` sees the restored (and
+    e.g. EMA-swapped) weights, e.g. to rebuild state derived from them before
+    the first evaluation step. Defaults to none.
+
+    Args:
+      model: The Keras model constructed by `create_model_for_eval`.
+
+    Returns:
+      A sequence of Keras callbacks.
+    """
+    del model
+    return []
+
   def export_model(self, model: keras.Model, model_dir: str):
     """Exports a Keras model.
 
@@ -524,6 +543,10 @@ class KerasTrainer(core.Trainer[KerasTask]):
         **self._maybe_get_model_kws(task, dataset)
     )
 
+    # Run `self.eval_callbacks` first so weight-swapping callbacks (e.g. EMA)
+    # take effect before task callbacks (e.g. corpus indexing) run
+    # `on_test_begin`.
+    callbacks = [*self.eval_callbacks, *task.create_eval_callbacks(model)]
     if keras.backend.backend() == "jax":
       [tb_cbk] = [
           cbk
@@ -535,7 +558,7 @@ class KerasTrainer(core.Trainer[KerasTask]):
         history = model.evaluate(
             dataset,
             steps=self._steps_per_eval,
-            callbacks=self.eval_callbacks,
+            callbacks=callbacks,
             return_dict=True,
         )
         epoch_dt = time.time() - epoch_start_time
@@ -543,7 +566,7 @@ class KerasTrainer(core.Trainer[KerasTask]):
         gc.collect()
       steps_per_second = self._steps_per_eval / epoch_dt  # pyrefly: ignore[unsupported-operation]
       tb_cbk.on_epoch_end(
-          0, self._val_logs(history, self.eval_callbacks, steps_per_second)
+          0, self._val_logs(history, callbacks, steps_per_second)
       )
       return history
 
@@ -551,7 +574,7 @@ class KerasTrainer(core.Trainer[KerasTask]):
       return model.evaluate(
           dataset,
           steps=self._steps_per_eval,
-          callbacks=self.eval_callbacks,
+          callbacks=callbacks,
       )
     finally:
       gc.collect()
@@ -730,6 +753,7 @@ class KerasTrainer(core.Trainer[KerasTask]):
           )
         self._restored = True
 
+    task_callbacks = list(task.create_eval_callbacks(model))
     history = None
     for epoch in ocp.checkpoint_utils.checkpoints_iterator(
         self._checkpoint_dir,
@@ -747,7 +771,9 @@ class KerasTrainer(core.Trainer[KerasTask]):
           # Keep `restore_callback` before `suite_callbacks` as a no-op on later
           # suites so callbacks inspecting preceding entries in `CallbackList`
           # still see `_RestoreCallback` with `_checkpoint_dir` and `_epoch`.
-          callbacks = [restore_callback, *suite_callbacks]
+          # Run `suite_callbacks` before `task_callbacks` so weight-swapping
+          # callbacks (e.g. EMA) take effect before task callbacks run.
+          callbacks = [restore_callback, *suite_callbacks, *task_callbacks]
           logging.info(
               "eval (%s) | epoch: % 6d | %s", suite_name, epoch, steps_msg
           )
@@ -778,7 +804,7 @@ class KerasTrainer(core.Trainer[KerasTask]):
 
           suite_tb_cbk.on_epoch_end(
               epoch,
-              self._val_logs(history, suite_callbacks, steps_per_second),
+              self._val_logs(history, callbacks, steps_per_second),
           )
       except FileNotFoundError:
         logging.info("Checkpoint epoch: %s did not finish writing...", epoch)

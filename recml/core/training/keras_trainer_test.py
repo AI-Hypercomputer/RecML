@@ -157,6 +157,64 @@ class _PyFuncKerasTask(_KerasTask):
     )
 
 
+class _RecordWeightsCallback(keras.callbacks.Callback):
+  """Records the model's kernel at the start of each evaluation."""
+
+  def __init__(self, model: keras.Model):
+    super().__init__()
+    self._model = model
+    self.kernels = []
+
+  def on_test_begin(self, logs=None):
+    self.kernels.append(float(self._model.layers[-1].kernel.numpy()[0, 0]))
+
+
+class _KerasTaskWithEvalCallbacks(_KerasTask):
+
+  def create_eval_callbacks(self, model: keras.Model):
+    self.callback = _RecordWeightsCallback(model)
+    return [self.callback]
+
+
+class _TaskMetricsCallback(keras_utils.MetricsCallback):
+  """Task-supplied eval callback that records a scalar metric on test end."""
+
+  def __init__(self, events: list[str]):
+    super().__init__()
+    self._events = events
+
+  def on_test_begin(self, logs=None):
+    del logs
+    self._events.append("task_begin")
+
+  def on_test_end(self, logs=None):
+    self._events.append("task_end")
+    self._record(logs, "task_custom/score", 42.0)
+
+
+class _TrainerOrderCallback(keras.callbacks.Callback):
+  """Trainer-supplied eval callback (e.g. EMA) that records on_test_begin."""
+
+  def __init__(self, events: list[str]):
+    super().__init__()
+    self._events = events
+
+  def on_test_begin(self, logs=None):
+    del logs
+    self._events.append("trainer_begin")
+
+
+class _KerasTaskWithMetricsEvalCallback(_KerasTask):
+
+  def __init__(self, events: list[str]):
+    super().__init__()
+    self._events = events
+
+  def create_eval_callbacks(self, model: keras.Model):
+    del model
+    return [_TaskMetricsCallback(self._events)]
+
+
 class KerasTrainerTest(parameterized.TestCase):
 
   def setUp(self):
@@ -354,6 +412,57 @@ class KerasTrainerTest(parameterized.TestCase):
 
     self.assertIn("overwrites existing evaluation log key", log.output[0])
     self.assertEqual(val_logs["val_custom/marker"], 7.0)
+
+  def test_task_eval_callbacks_see_restored_weights(self):
+    if keras.backend.backend() != "jax":
+      self.skipTest("Continuous eval is only supported on the Jax backend.")
+    trainer = keras_trainer.KerasTrainer(
+        distribution=keras.distribution.DataParallel(),
+        train_steps=5,
+        steps_per_eval=1,
+        steps_per_loop=5,
+        model_dir=self.create_tempdir().full_path,
+        continuous_eval_timeout=5,
+    )
+    task = _KerasTaskWithEvalCallbacks()
+    experiment = core.Experiment(task, trainer)
+    core.run_experiment(experiment, core.Trainer.Mode.TRAIN)
+    keras.backend.clear_session()
+
+    core.run_experiment(experiment, core.Trainer.Mode.CONTINUOUS_EVAL)
+    # The kernel starts at -1.0 and training moves it, so the callback ran
+    # after the checkpoint restore.
+    self.assertNotEmpty(task.callback.kernels)
+    self.assertNotAlmostEqual(task.callback.kernels[0], -1.0)
+
+  def test_task_eval_callbacks_run_after_trainer_callbacks_and_log_metrics(
+      self,
+  ):
+    is_jax = keras.backend.backend() == "jax"
+    model_dir = self.create_tempdir().full_path
+    events: list[str] = []
+    task = _KerasTaskWithMetricsEvalCallback(events)
+    trainer = keras_trainer.KerasTrainer(
+        model_dir=model_dir,
+        steps_per_eval=1,
+        eval_callbacks=[_TrainerOrderCallback(events)],
+        distribution=keras.distribution.DataParallel() if is_jax else None,
+    )
+    if is_jax:
+      with mock.patch.object(
+          keras_utils.EpochSummaryCallback, "on_epoch_end", autospec=True
+      ) as mock_on_epoch_end:
+        core.run_experiment(
+            core.Experiment(task, trainer), core.Trainer.Mode.EVAL
+        )
+      mock_on_epoch_end.assert_called_once()
+      logged = mock_on_epoch_end.call_args[0][2]
+      self.assertEqual(logged["val_task_custom/score"], 42.0)
+    else:
+      core.run_experiment(
+          core.Experiment(task, trainer), core.Trainer.Mode.EVAL
+      )
+    self.assertEqual(events, ["trainer_begin", "task_begin", "task_end"])
 
   def test_eval_name(self):
     if keras.backend.backend() != "jax":
