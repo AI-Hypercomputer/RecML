@@ -744,7 +744,7 @@ def _contract_compacted(
 
 def estimate_confusion_matrix_batched(
     predictions: jax.Array,
-    labels: jax.Array,
+    labels: jax.Array | None,
     weights_batch: jax.Array,
     thresholds: Sequence[float] = (0.0,),
     *,
@@ -762,7 +762,8 @@ def estimate_confusion_matrix_batched(
     labels: The labels of shape [*sample_dims, *class_dims], where non-zero
       entries indicate positives. Ignored for positive detection when
       `sparse_positive_indices` is provided (only shape equality with
-      `predictions` is checked).
+      `predictions` is checked when `labels` is not `None`). May be `None` only
+      when `sparse_positive_indices` is provided.
     weights_batch: A batch of `K` sample weight arrays of shape `[K,
       *sample_dims]` with `0 <= len(sample_dims) < predictions.ndim` (so `1 <=
       weights_batch.ndim <= predictions.ndim` and `weights_batch.shape[1:] ==
@@ -773,7 +774,8 @@ def estimate_confusion_matrix_batched(
       per sample. Requires an integer dtype and a single trailing class axis
       (`len(class_dims) == 1`, with `num_classes = predictions.shape[-1]`).
       Duplicate IDs along `axis=-1` and out-of-range padding IDs (`< 0` or `>=
-      num_classes`) are ignored. When `None`, positives are read from `labels`.
+      num_classes`) are ignored. When `None`, positives are read from `labels`
+      (which must not be `None`).
     threshold_batch_size: Optional positive integer (`>= 1`) chunk size for
       threshold evaluation. Values `>= len(thresholds)` or empty inputs evaluate
       all thresholds in a single `jax.vmap`; smaller explicit values chunk scans
@@ -820,18 +822,27 @@ def estimate_confusion_matrix_batched(
     and dtype `float32`.
 
   Raises:
-    ValueError: If `predictions.shape != labels.shape`, `weights_batch.ndim < 1`
-      or `weights_batch.ndim > predictions.ndim`, `weights_batch.shape[1:]` does
-      not match the leading dimensions of `predictions`, `thresholds` is not 1D,
-      `threshold_batch_size` or `compact_chunk_size` is not a positive integer,
-      or `sparse_positive_indices` is provided with `len(class_dims) != 1`, a
+    ValueError: If `predictions.shape != labels.shape` when `labels` is not
+      `None`, both `labels` and `sparse_positive_indices` are `None`,
+      `weights_batch.ndim < 1` or `weights_batch.ndim > predictions.ndim`,
+      `weights_batch.shape[1:]` does not match the leading dimensions of
+      `predictions`, `thresholds` is not 1D, `threshold_batch_size` or
+      `compact_chunk_size` is not a positive integer, or
+      `sparse_positive_indices` is provided with `len(class_dims) != 1`, a
       rank/leading-shape mismatch against `predictions.shape[:-1]`, or a
       non-integer dtype.
   """
-  if predictions.shape != labels.shape:
+  if labels is not None and predictions.shape != labels.shape:
     raise ValueError(
         "Predictions and labels must have the same shape. Got"
         f" {predictions.shape} and {labels.shape} respectively."
+    )
+  raw_target = (
+      sparse_positive_indices if sparse_positive_indices is not None else labels
+  )
+  if raw_target is None:
+    raise ValueError(
+        "labels must be provided when sparse_positive_indices is None."
     )
   if weights_batch.ndim < 1:
     raise ValueError(
@@ -944,16 +955,16 @@ def estimate_confusion_matrix_batched(
     weights_flat = jnp.asarray(weights_batch, dtype=jnp.float32).reshape(
         k_slices, num_samples
     )
-    if sparse_positive_indices is not None:
-      target_2d = jnp.asarray(sparse_positive_indices).reshape(
-          num_samples, sparse_positive_indices.shape[-1]
+    if is_sparse:
+      target_2d = jnp.asarray(raw_target).reshape(
+          num_samples, raw_target.shape[-1]
       )
     else:
       # Cast non-JAX labels to bool on the host so device conversion does not
       # zero 64-bit (when jax_enable_x64=False) or subnormal float32 positives,
       # while deferring jax.Array casts until active rows are gathered.
-      label_dtype = None if isinstance(labels, jax.Array) else jnp.bool_
-      target_2d = jnp.asarray(labels, dtype=label_dtype).reshape(
+      label_dtype = None if isinstance(raw_target, jax.Array) else jnp.bool_
+      target_2d = jnp.asarray(raw_target, dtype=label_dtype).reshape(
           num_samples, num_classes_per_sample
       )
     # Lift non-JAX inputs such as NumPy arrays before traced indexing.
@@ -967,11 +978,6 @@ def estimate_confusion_matrix_batched(
         contract_fn=_contract_rows,
     )
   else:
-    raw_target = (
-        sparse_positive_indices
-        if sparse_positive_indices is not None
-        else labels
-    )
     contracted = _contract_rows(preds_2d, raw_target, weights_batch)
   return (
       contracted[:, 0, :],

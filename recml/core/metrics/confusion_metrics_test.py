@@ -1130,10 +1130,57 @@ class ConfusionMetricsTest(parameterized.TestCase):
           sparse_positive_indices=np.zeros((4, 2), dtype=np.bool_),
           expected_regex='must have an integer dtype',
       ),
+      dict(
+          testcase_name='labels_none_without_sparse',
+          labels=None,
+          weights_batch=np.ones((1, 4), dtype=np.float32),
+          thresholds=[0.0],
+          threshold_batch_size=None,
+          expected_regex=(
+              'labels must be provided when sparse_positive_indices is None'
+          ),
+      ),
+      dict(
+          testcase_name='labels_none_with_invalid_sparse',
+          labels=None,
+          weights_batch=np.ones((1, 4), dtype=np.float32),
+          thresholds=[0.0],
+          threshold_batch_size=None,
+          sparse_positive_indices=np.zeros((3, 2), dtype=np.int32),
+          expected_regex='sparse_positive_indices shape mismatch',
+      ),
+      dict(
+          testcase_name='labels_shape_mismatch_with_sparse',
+          labels=np.zeros((3, 4), dtype=np.float32),
+          weights_batch=np.ones((1, 4), dtype=np.float32),
+          thresholds=[0.0],
+          threshold_batch_size=None,
+          sparse_positive_indices=np.zeros((4, 2), dtype=np.int32),
+          expected_regex='same shape',
+      ),
+      dict(
+          testcase_name='labels_none_precedes_invalid_weights',
+          labels=None,
+          weights_batch=np.array(1.0, dtype=np.float32),
+          thresholds=[0.0],
+          threshold_batch_size=None,
+          expected_regex=(
+              'labels must be provided when sparse_positive_indices is None'
+          ),
+      ),
+      dict(
+          testcase_name='labels_shape_mismatch_precedes_downstream',
+          labels=np.zeros((3, 4), dtype=np.float32),
+          weights_batch=np.array(1.0, dtype=np.float32),
+          thresholds=[0.0],
+          threshold_batch_size=None,
+          sparse_positive_indices=np.zeros((3, 2), dtype=np.int32),
+          expected_regex='same shape',
+      ),
   )
   def test_estimate_confusion_matrix_batched_value_errors(
       self,
-      labels: np.ndarray,
+      labels: np.ndarray | None,
       weights_batch: np.ndarray,
       thresholds: Any,
       threshold_batch_size: Any,
@@ -1167,7 +1214,7 @@ class ConfusionMetricsTest(parameterized.TestCase):
   def _run_compact(
       self,
       weights: Sequence[Sequence[float]] | np.ndarray,
-      labels: np.ndarray = _COMPACT_LABELS,
+      labels: np.ndarray | None = _COMPACT_LABELS,
       sparse_indices: np.ndarray | None = None,
       *,
       chunk_size: int | None,
@@ -1263,6 +1310,13 @@ class ConfusionMetricsTest(parameterized.TestCase):
           expected_active=True,
       ),
       dict(
+          testcase_name='sparse_labels_none_active',
+          has_labels=False,
+          sparse_spec=jax.ShapeDtypeStruct((6, 3), jnp.int32),
+          chunk_size=2,
+          expected_active=True,
+      ),
+      dict(
           testcase_name='auto_chunk_active',
           pred_shape=(80_000, 1),
           weight_shape=(2, 80_000),
@@ -1301,6 +1355,7 @@ class ConfusionMetricsTest(parameterized.TestCase):
       expected_active: bool,
       pred_shape: tuple[int, ...] = (6, 4),
       weight_shape: tuple[int, ...] = (2, 6),
+      has_labels: bool = True,
       sparse_spec: jax.ShapeDtypeStruct | None = None,
       num_thresholds: int = 5,
       threshold_batch_size: int | None = 2,
@@ -1310,7 +1365,7 @@ class ConfusionMetricsTest(parameterized.TestCase):
 
     def _fn(
         preds: jax.Array,
-        labels: jax.Array,
+        labels: jax.Array | None,
         weights: jax.Array,
         sparse_indices: jax.Array | None,
     ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
@@ -1326,7 +1381,7 @@ class ConfusionMetricsTest(parameterized.TestCase):
 
     jaxpr = jax.make_jaxpr(_fn)(
         jax.ShapeDtypeStruct(pred_shape, jnp.float32),
-        jax.ShapeDtypeStruct(pred_shape, jnp.float32),
+        jax.ShapeDtypeStruct(pred_shape, jnp.float32) if has_labels else None,
         jax.ShapeDtypeStruct(weight_shape, jnp.float32),
         sparse_spec,
     )
@@ -1482,12 +1537,22 @@ class ConfusionMetricsTest(parameterized.TestCase):
           sparse_indices=_COMPACT_SPARSE_IDS,
           sparse_in_spec=jax.sharding.PartitionSpec('batch', None, None),
       ),
+      dict(
+          testcase_name='sparse_labels_none',
+          labels=None,
+          labels_in_spec=None,
+          sparse_indices=_COMPACT_SPARSE_IDS,
+          sparse_in_spec=jax.sharding.PartitionSpec('batch', None, None),
+      ),
   )
   def test_estimate_confusion_matrix_batched_compact_shard_map_vma(
       self,
-      labels: np.ndarray,
+      labels: np.ndarray | None,
       sparse_indices: np.ndarray | None,
       sparse_in_spec: jax.sharding.PartitionSpec | None,
+      labels_in_spec: jax.sharding.PartitionSpec | None = (
+          jax.sharding.PartitionSpec('batch', None, None)
+      ),
   ) -> None:
     batch_mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ('batch',))
     partition_spec = jax.sharding.PartitionSpec
@@ -1499,7 +1564,7 @@ class ConfusionMetricsTest(parameterized.TestCase):
         mesh=batch_mesh,
         in_specs=(
             partition_spec('batch', None, None),
-            partition_spec('batch', None, None),
+            labels_in_spec,
             partition_spec(None, 'batch', None),
             sparse_in_spec,
         ),
@@ -1508,7 +1573,7 @@ class ConfusionMetricsTest(parameterized.TestCase):
     )
     def _sharded_step(
         preds_shard: jax.Array,
-        labels_shard: jax.Array,
+        labels_shard: jax.Array | None,
         weights_shard: jax.Array,
         sparse_shard: jax.Array | None,
     ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
@@ -1553,6 +1618,77 @@ class ConfusionMetricsTest(parameterized.TestCase):
           (0.5,),
           compact_chunk_size=invalid_chunk_size,
       )
+
+  @parameterized.named_parameters(
+      # (tp, tn, fp, fn): 1 * (1, 2, 0, 1) + 2 * (1, 2, 1, 0).
+      dict(
+          testcase_name='sparse_with_padding_eager',
+          sparse_indices=np.array([[0, 2], [1, -1]], dtype=np.int32),
+          fn=confusion_metrics.estimate_confusion_matrix_batched,
+          expected_counts=(3.0, 6.0, 2.0, 1.0),
+      ),
+      dict(
+          testcase_name='sparse_with_padding_jit',
+          sparse_indices=np.array([[0, 2], [1, -1]], dtype=np.int32),
+          fn=_JIT_ESTIMATE_BATCHED,
+          expected_counts=(3.0, 6.0, 2.0, 1.0),
+      ),
+      # (tp, tn, fp, fn): 1 * (0, 3, 1, 0) + 2 * (0, 2, 2, 0).
+      dict(
+          testcase_name='empty_slots_eager',
+          sparse_indices=np.zeros((2, 0), dtype=np.int32),
+          fn=confusion_metrics.estimate_confusion_matrix_batched,
+          expected_counts=(0.0, 7.0, 5.0, 0.0),
+      ),
+      dict(
+          testcase_name='empty_slots_jit',
+          sparse_indices=np.zeros((2, 0), dtype=np.int32),
+          fn=_JIT_ESTIMATE_BATCHED,
+          expected_counts=(0.0, 7.0, 5.0, 0.0),
+      ),
+  )
+  def test_estimate_confusion_matrix_batched_sparse_labels_none_literals(
+      self,
+      sparse_indices: np.ndarray,
+      fn: Callable[..., tuple[jax.Array, ...]],
+      expected_counts: tuple[float, float, float, float],
+  ) -> None:
+    predictions = np.array(
+        [[0.9, 0.2, 0.4, 0.1], [0.1, 0.9, 0.3, 0.7]], dtype=np.float32
+    )
+    weights_batch = np.array([[1.0, 2.0]], dtype=np.float32)
+    expected = tuple(
+        np.array([[count]], dtype=np.float32) for count in expected_counts
+    )
+    got = fn(
+        predictions,
+        None,
+        weights_batch,
+        (0.5,),
+        sparse_positive_indices=sparse_indices,
+    )
+    self._assert_confusion_close(got, expected)
+
+  @parameterized.named_parameters(
+      dict(testcase_name='uncompacted_jit', chunk_size=None),
+      dict(testcase_name='compacted_jit', chunk_size=2),
+  )
+  def test_estimate_confusion_matrix_batched_sparse_labels_none_parity(
+      self, chunk_size: int | None
+  ) -> None:
+    got = self._run_compact(
+        _COMPACT_ROW0_TAIL_WEIGHTS,
+        None,
+        _COMPACT_SPARSE_IDS,
+        chunk_size=chunk_size,
+    )
+    expected = self._run_compact(
+        _COMPACT_ROW0_TAIL_WEIGHTS,
+        np.zeros_like(_COMPACT_LABELS),
+        _COMPACT_SPARSE_IDS,
+        chunk_size=chunk_size,
+    )
+    self._assert_confusion_close(got, expected)
 
   @parameterized.named_parameters(
       dict(testcase_name='int8', idx_dtype=np.int8, num_classes=200),
